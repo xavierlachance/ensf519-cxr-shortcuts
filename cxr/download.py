@@ -34,6 +34,9 @@ def download_file(url: str, dest: Path, expected_size: int, retries: int = 8) ->
     part = dest.with_name(dest.name + ".part")
     for attempt in range(1, retries + 1):
         start = part.stat().st_size if part.exists() else 0
+        if start == expected_size:  # finished earlier, but interrupted before the rename
+            part.replace(dest)
+            return
         if start > expected_size:
             part.unlink()
             start = 0

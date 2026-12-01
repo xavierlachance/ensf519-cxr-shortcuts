@@ -6,7 +6,14 @@ import pytest
 
 from cxr.config import LABELS, nih_processed_dir, nih_raw_dir
 from cxr.data import select_rows
-from cxr.metadata import assign_splits, build_metadata, parse_finding_labels, read_bboxes, scale_bboxes
+from cxr.metadata import (
+    assign_splits,
+    build_metadata,
+    parse_finding_labels,
+    read_bboxes,
+    read_data_entry,
+    scale_bboxes,
+)
 
 HEADER = (
     "Image Index,Finding Labels,Follow-up #,Patient ID,Patient Age,Patient Sex,View Position,"
@@ -40,6 +47,21 @@ def test_parse_finding_labels():
     assert out.loc[2, "Hernia"] == 1
     with pytest.raises(ValueError, match="Unknown"):
         parse_finding_labels(pd.Series(["Covid"]))
+
+
+def test_read_data_entry_parses_string_ages(tmp_path):
+    """Older CSVs (e.g. Kaggle's Data_Entry_2017.csv layout) may store ages like '058Y'."""
+    path = tmp_path / "Data_Entry_2017.csv"
+    path.write_text(
+        "Image Index,Finding Labels,Follow-up #,Patient ID,Patient Age,Patient Gender,View Position,"
+        "OriginalImage[Width,Height],OriginalImagePixelSpacing[x,y],\n"
+        "00000001_000.png,Hernia,0,1,058Y,M,PA,2500,2048,0.14,0.14,\n"
+        "00000002_000.png,No Finding,0,2,007Y,F,AP,2500,2048,0.14,0.14,\n"
+    )
+    df = read_data_entry(path)
+    assert df["age"].tolist() == [58, 7]
+    assert df["sex"].tolist() == ["M", "F"]
+    assert df.loc[0, "Hernia"] == 1
 
 
 def test_build_metadata(tmp_path):

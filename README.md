@@ -106,6 +106,8 @@ Each run folder `outputs/runs/<model>_s<seed>/` holds:
 
 Every analysis after that runs from the saved predictions on any CPU.
 
+`cxr.summarize` groups runs into experiments by folder name without the seed: `B_s0`, `B_s1` and `B_s2` form experiment B. Give variants their own name, for example `--run-name B_T5_s0`. The summary stops with an error if two runs in one experiment have different settings or the same seed.
+
 **Evaluation**
 - **Scores:** AUROC per finding and the mean over the 14 findings, on all test images and separately inside AP and PA images.
 - **Confidence intervals:** 95% patient-level bootstrap (1,000 resamples). The same resamples are used for every model, so model differences are paired. A difference counts only if its CI excludes zero.

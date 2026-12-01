@@ -2,16 +2,30 @@
 
 from __future__ import annotations
 
+import dataclasses
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
 
+from cxr import engine
 from cxr import train as train_cli
 from cxr.data import load_processed
 from cxr.engine import TrainConfig, fit
 from cxr.evaluate import evaluate_run
-from cxr.summarize import summarize
-from cxr.utils import load_json
+from cxr.summarize import experiment_name, summarize
+from cxr.synthetic import make_synthetic
+from cxr.utils import load_json, save_json
+
+
+def test_experiment_name():
+    assert experiment_name("B_s0") == "B"
+    assert experiment_name("C_noview_s12") == "C_noview"
+    assert experiment_name("B_s0_sub20000") == "B_sub20000"
+    assert experiment_name("B_T5_s2") == "B_T5"
+    assert experiment_name("B_debug") == "B_debug"
+    assert experiment_name("baseline_s1") == "baseline"
 
 CPU = torch.device("cpu")
 
@@ -51,7 +65,7 @@ def test_train_evaluate_summarize(synthetic_dir, tmp_path):
         assert (out / name).exists()
 
 
-def test_interrupted_run_resumes_where_it_stopped(synthetic_dir, tmp_path):
+def test_interrupted_run_resumes_where_it_stopped(synthetic_dir, tmp_path, monkeypatch):
     data = load_processed(synthetic_dir)
     cfg = TrainConfig.for_model("A", seed=0, epochs=3, batch_size=32, patience=5)
 
@@ -62,7 +76,20 @@ def test_interrupted_run_resumes_where_it_stopped(synthetic_dir, tmp_path):
     with pytest.raises(Interrupted):
         fit(cfg, data, tmp_path / "resumed", device=CPU, log=stop_after_first_epoch)
     assert torch.load(tmp_path / "resumed" / "last.pt", weights_only=False)["state"]["epoch"] == 1
+
+    # The checkpoint must be loaded on the CPU: on a GPU, map_location="cuda" would turn the saved RNG
+    # states into CUDA tensors, which torch.set_rng_state rejects (every resumed TALC job would crash).
+    real_load, map_locations = torch.load, []
+
+    def recording_load(*args, **kwargs):
+        map_locations.append(kwargs.get("map_location"))
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "load", recording_load)
     fit(cfg, data, tmp_path / "resumed", resume=True, device=CPU, log=quiet)
+    monkeypatch.setattr(torch, "load", real_load)
+    assert map_locations == ["cpu"]
+
     fit(cfg, data, tmp_path / "straight", device=CPU, log=quiet)
 
     resumed = torch.load(tmp_path / "resumed" / "last.pt", weights_only=False)
@@ -73,6 +100,85 @@ def test_interrupted_run_resumes_where_it_stopped(synthetic_dir, tmp_path):
     assert [h["val_mean_auroc"] for h in load_json(tmp_path / "resumed" / "history.json")] == pytest.approx(
         [h["val_mean_auroc"] for h in load_json(tmp_path / "straight" / "history.json")]
     )
+
+
+def test_diverged_training_stops_with_a_clear_error(synthetic_dir, tmp_path, monkeypatch):
+    data = load_processed(synthetic_dir)
+    real_predict = engine.predict
+
+    def nan_predict(*args, **kwargs):
+        probs, rows = real_predict(*args, **kwargs)
+        return np.full_like(probs, np.nan), rows
+
+    monkeypatch.setattr(engine, "predict", nan_predict)
+    with pytest.raises(FloatingPointError, match="diverged"):
+        fit(TrainConfig.for_model("A", seed=0, epochs=2, batch_size=32), data, tmp_path / "run", device=CPU, log=quiet)
+    assert not (tmp_path / "run" / "last.pt").exists()  # the broken model was not saved
+    assert not (tmp_path / "run" / "best.pt").exists()
+
+
+def test_validation_set_without_positives_is_rejected(synthetic_dir, tmp_path):
+    data = load_processed(synthetic_dir)
+    labels = data.labels.copy()
+    labels[data.rows("val")] = 0
+    with pytest.raises(ValueError, match="validation"):
+        fit(TrainConfig.for_model("A", seed=0, epochs=1, batch_size=32), dataclasses.replace(data, labels=labels),
+            tmp_path / "run", device=CPU, log=quiet)
+
+
+def test_evaluate_refuses_data_that_does_not_match_training(synthetic_dir, tmp_path, monkeypatch, capsys):
+    data = load_processed(synthetic_dir)
+    run = tmp_path / "baseline_s0"
+    fit(TrainConfig.for_model("baseline", seed=0, epochs=1, batch_size=64), data, run, device=CPU, log=quiet)
+    cfg = load_json(run / "config.json")
+    assert Path(cfg["data_dir"]).is_absolute()
+
+    cfg["data_dir"] = str(tmp_path / "moved_away")  # e.g. the run was copied from TALC
+    save_json(cfg, run / "config.json")
+    other_root = tmp_path / "other"
+    make_synthetic(other_root / "nih" / "processed", n_patients=120, image_size=64, seed=1)
+    monkeypatch.setenv("CXR_DATA_DIR", str(other_root))  # the default data folder now holds other data
+    with pytest.raises(ValueError, match="does not match"):
+        evaluate_run(run, n_boot=0, device=CPU)
+    assert "not on this machine" in capsys.readouterr().out
+    evaluate_run(run, data_dir=synthetic_dir, n_boot=0, device=CPU)  # the right folder still works
+
+
+def fake_run(runs_dir: Path, name: str, data, model: str, seed: int, **settings) -> None:
+    """A run folder with config.json and random test predictions (no training needed)."""
+    run = runs_dir / name
+    run.mkdir(parents=True)
+    save_json({**dataclasses.asdict(TrainConfig.for_model(model, seed=seed, **settings)), "n_train": 0}, run / "config.json")
+    rows = data.rows("test")
+    probs = np.random.default_rng(seed).random((len(rows), 14)).astype(np.float32)
+    np.savez(run / "test_preds.npz", probs=probs, rows=rows, labels=data.labels[rows].astype(np.uint8),
+             patient_id=data.patient_ids[rows], view=data.views[rows].astype("U2"))
+
+
+def test_summarize_keeps_different_experiments_apart(synthetic_dir, tmp_path):
+    data = load_processed(synthetic_dir)
+    runs = tmp_path / "runs"
+    fake_run(runs, "B_s0", data, "B", 0)
+    fake_run(runs, "B_s1", data, "B", 1)
+    fake_run(runs, "B_debug", data, "B", 0, epochs=1)  # a quick debug run must not count as a seed of B
+    summary = summarize(runs, tmp_path / "out", tmp_path / "out", n_boot=20)["summary"].set_index(["model", "stratum"])
+    assert summary.loc[("B", "all"), "n_seeds"] == 2
+    assert summary.loc[("B_debug", "all"), "n_seeds"] == 1
+    assert (summary["n_labels"] > 0).all() and "boot_dropped" in summary
+
+
+def test_summarize_rejects_mixed_settings_and_repeated_seeds(synthetic_dir, tmp_path):
+    data = load_processed(synthetic_dir)
+    mixed = tmp_path / "mixed"
+    fake_run(mixed, "B_s0", data, "B", 0)
+    fake_run(mixed, "B_s1", data, "B", 1, lr=1e-4)
+    with pytest.raises(SystemExit, match="different settings"):
+        summarize(mixed, tmp_path / "out", tmp_path / "out", n_boot=20)
+    repeated = tmp_path / "repeated"
+    fake_run(repeated, "B_s0", data, "B", 0)
+    fake_run(repeated, "B_s1", data, "B", 0)  # folder says seed 1, config says seed 0
+    with pytest.raises(SystemExit, match="same seed"):
+        summarize(repeated, tmp_path / "out", tmp_path / "out", n_boot=20)
 
 
 def test_resume_refuses_changed_settings(synthetic_dir, tmp_path):

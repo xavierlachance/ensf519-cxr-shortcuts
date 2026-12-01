@@ -4,7 +4,15 @@ import numpy as np
 import pytest
 from sklearn.metrics import roc_auc_score
 
-from cxr.metrics import PatientBootstrap, auroc, evaluate_predictions, per_label_auroc, view_only_auroc
+from cxr.metrics import (
+    PatientBootstrap,
+    auroc,
+    bootstrap_means,
+    defined_labels,
+    evaluate_predictions,
+    per_label_auroc,
+    view_only_auroc,
+)
 
 
 def test_auroc_matches_sklearn_with_ties():
@@ -62,6 +70,33 @@ def test_evaluate_predictions_structure():
     low, high = result["all"]["mean_auroc_ci"]
     assert low <= result["all"]["mean_auroc"] <= high
     assert len(result["all"]["per_label"]) == 14
+
+
+def test_bootstrap_means_keep_the_label_set_fixed():
+    """A label with positives in one patient disappears from some resamples: those resamples must be dropped
+    (NaN), not averaged over the remaining labels."""
+    rng = np.random.default_rng(4)
+    n = 30
+    patients = np.arange(n)
+    labels = np.zeros((n, 2), dtype=np.uint8)
+    labels[:, 0] = rng.random(n) < 0.5
+    labels[0, 1] = 1  # only patient 0 has label 1
+    probs = rng.random((n, 2))
+
+    boot = PatientBootstrap(patients, n_boot=300, seed=0)
+    samples = boot.per_label(labels, probs)
+    used = defined_labels(labels)
+    assert used.tolist() == [True, True]
+    means = bootstrap_means(samples, used)
+    dropped = np.isnan(means)
+    assert dropped.any() and not dropped.all()
+    assert np.array_equal(dropped, np.isnan(samples[:, 1]))
+    assert np.allclose(means[~dropped], samples[~dropped].mean(axis=1))
+
+    result = evaluate_predictions(labels, probs, patients, np.array(["PA"] * n), n_boot=300)
+    assert result["all"]["n_labels"] == 2
+    assert result["all"]["bootstrap_dropped"] == int(dropped.sum())
+    assert result["AP"]["n_labels"] == 0 and np.isnan(result["AP"]["mean_auroc"])  # no AP images at all
 
 
 def test_view_only_auroc():

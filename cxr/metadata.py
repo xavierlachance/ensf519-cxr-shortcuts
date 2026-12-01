@@ -39,7 +39,7 @@ def read_data_entry(path: str | Path) -> pd.DataFrame:
         raise ValueError(f"Unexpected sex column in {path}: {raw.columns[5]!r}")
 
     age = raw["Patient Age"]
-    if age.dtype == object:  # older CSVs store ages like "058Y"
+    if not pd.api.types.is_numeric_dtype(age):  # older CSVs store ages like "058Y" (object or str dtype)
         age = age.astype(str).str.extract(r"(\d+)", expand=False)
     df = pd.DataFrame(
         {

@@ -3,9 +3,14 @@
     python -m cxr.summarize                      # every run in outputs/runs with test predictions
     python -m cxr.summarize --include-subsets    # also pilot runs trained on a subset
 
-For each model, AUROC is averaged over seeds. The 95% CI comes from a patient-level bootstrap of the test
-set, where each resample averages the seeds; the same resamples are used for every model, so differences
-between two models are paired. A difference "counts" only if its CI excludes zero.
+Runs are grouped into experiments by folder name without the seed: B_s0, B_s1 and B_s2 form experiment "B";
+B_T5_s0 would form "B_T5". All runs of an experiment must have the same settings and different seeds.
+
+For each experiment, AUROC is averaged over seeds. The 95% CI comes from a patient-level bootstrap of the
+test set, where each resample averages the seeds; the same resamples are used for every experiment, so
+differences are paired. A difference "counts" only if its CI excludes zero. Means cover the findings with
+positive and negative images in that subset (n_labels); resamples in which one of them has no positive
+image are left out (boot_dropped).
 
 Writes outputs/results/{summary,per_label,comparisons,view_only}.csv, a markdown report
 outputs/results/results.md and the figure assets/auroc_by_view.png.
@@ -14,21 +19,43 @@ outputs/results/results.md and the figure assets/auroc_by_view.png.
 from __future__ import annotations
 
 import argparse
+import re
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from cxr.config import LABELS, PROJECT_ROOT, runs_dir
-from cxr.metrics import PatientBootstrap, STRATA, nanmean, per_label_auroc, percentile_ci, strata_masks, view_only_auroc
+from cxr.metrics import (
+    STRATA,
+    PatientBootstrap,
+    bootstrap_means,
+    defined_labels,
+    nanmean,
+    per_label_auroc,
+    percentile_ci,
+    strata_masks,
+    view_only_auroc,
+)
 from cxr.models import MODEL_NAMES
 from cxr.utils import load_json
 
 COMPARISONS = [("B", "A"), ("B", "baseline"), ("C", "B"), ("C", "C_noview"), ("C_noview", "B")]
+SEED_TOKEN = re.compile(r"_s\d+(?=_|$)")
+# Settings that define an experiment: runs grouped together must agree on all of them (the seed may differ).
+EXPERIMENT_KEYS = (
+    "model", "epochs", "batch_size", "lr", "weight_decay", "pct_start", "patience", "pos_weight_max",
+    "augment", "amp", "pretrained", "train_subset", "val_subset", "max_steps_per_epoch", "image_size",
+)
+
+
+def experiment_name(run_name: str) -> str:
+    """Run folder name without its seed: 'B_s0' -> 'B', 'B_s0_sub20000' -> 'B_sub20000', 'B_debug' -> 'B_debug'."""
+    return SEED_TOKEN.sub("", run_name, count=1)
 
 
 def load_runs(directory: Path, split: str = "test", include_subsets: bool = False) -> dict[str, list[dict]]:
-    """Evaluated runs grouped by model name."""
+    """Evaluated runs grouped by experiment. Fails if an experiment mixes settings or repeats a seed."""
     runs: dict[str, list[dict]] = {}
     for config_path in sorted(Path(directory).glob("*/config.json")):
         preds_path = config_path.parent / f"{split}_preds.npz"
@@ -39,7 +66,23 @@ def load_runs(directory: Path, split: str = "test", include_subsets: bool = Fals
             continue
         with np.load(preds_path) as f:
             preds = {key: f[key] for key in f.files}
-        runs.setdefault(cfg["model"], []).append({"name": config_path.parent.name, "seed": cfg["seed"], **preds})
+        run_name = config_path.parent.name
+        runs.setdefault(experiment_name(run_name), []).append(
+            {"name": run_name, "seed": cfg["seed"], "settings": {k: cfg.get(k) for k in EXPERIMENT_KEYS}, **preds}
+        )
+    for experiment, items in runs.items():
+        seeds = [r["seed"] for r in items]
+        if len(set(seeds)) != len(seeds):
+            names = ", ".join(r["name"] for r in items)
+            raise SystemExit(f"Experiment {experiment!r} has several runs with the same seed ({names}); remove the duplicates.")
+        first = items[0]
+        for run in items[1:]:
+            changed = {k: (first["settings"][k], run["settings"][k]) for k in EXPERIMENT_KEYS if first["settings"][k] != run["settings"][k]}
+            if changed:
+                raise SystemExit(
+                    f"{first['name']} and {run['name']} are grouped as experiment {experiment!r} but have different "
+                    f"settings {changed}. Rename one of the folders (e.g. B_lr1e-4_s0) or move it out of {directory}."
+                )
     return runs
 
 
@@ -78,6 +121,8 @@ def summarize(
     boot = PatientBootstrap(reference["patient_id"], n_boot, seed)
     models = [m for m in MODEL_NAMES if m in runs] + sorted(set(runs) - set(MODEL_NAMES))
 
+    used = {stratum: defined_labels(labels, masks[stratum]) for stratum in STRATA}  # same for every experiment
+
     summary, per_label, boot_means, point_means = [], [], {}, {}
     for model in models:
         items = sorted(runs[model], key=lambda r: r["seed"])
@@ -85,8 +130,9 @@ def summarize(
             mask = masks[stratum]
             point = np.stack([per_label_auroc(labels, r["probs"], mask) for r in items])  # [seeds, labels]
             samples = np.stack([boot.per_label(labels, r["probs"], mask) for r in items])  # [seeds, boot, labels]
-            seed_means = nanmean(point, axis=1)
-            boot_means[model, stratum] = nanmean(nanmean(samples, axis=0), axis=1)
+            seed_means = bootstrap_means(point, used[stratum])  # [seeds]
+            # Undefined labels give NaN in the same resamples for every seed, so averaging seeds keeps them NaN.
+            boot_means[model, stratum] = bootstrap_means(samples.mean(axis=0), used[stratum])
             point_means[model, stratum] = float(np.mean(seed_means))
             low, high = percentile_ci(boot_means[model, stratum])
             summary.append(
@@ -95,10 +141,12 @@ def summarize(
                     "stratum": stratum,
                     "n_seeds": len(items),
                     "n_images": int(mask.sum()),
+                    "n_labels": int(used[stratum].sum()),
                     "mean_auroc": point_means[model, stratum],
                     "sd_over_seeds": float(np.std(seed_means, ddof=1)) if len(items) > 1 else np.nan,
                     "ci_low": low,
                     "ci_high": high,
+                    "boot_dropped": int(np.isnan(boot_means[model, stratum]).sum()),
                 }
             )
             label_means = nanmean(point, axis=0)
@@ -155,8 +203,10 @@ def _write_markdown(tables: dict[str, pd.DataFrame], runs: dict, path: Path, spl
     run_list = ", ".join(f"{m}: {len(items)} seed(s)" for m, items in runs.items())
     parts = [
         f"# Results ({split} set)",
-        f"Runs: {run_list}. 95% CIs: patient-level bootstrap, {n_boot} resamples.",
-        "## Mean AUROC over the 14 findings",
+        f"Experiments: {run_list}. 95% CIs: patient-level bootstrap, {n_boot} resamples.",
+        "## Mean AUROC over the findings",
+        "Each mean covers the `n_labels` findings with positive and negative images in that subset; "
+        "`boot_dropped` resamples were left out because one of those findings had no positive image in them.",
         markdown_table(tables["summary"]),
         "## Paired differences (counts only if the CI excludes zero)",
         markdown_table(tables["comparisons"]) if len(tables["comparisons"]) else "_Needs two models._",

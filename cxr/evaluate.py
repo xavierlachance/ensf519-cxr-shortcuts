@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from cxr.config import nih_processed_dir
 from cxr.data import load_processed, make_dataset, make_loader
 from cxr.engine import predict
 from cxr.metrics import evaluate_predictions
@@ -22,12 +23,28 @@ from cxr.utils import default_num_workers, get_device, load_json, save_json
 
 
 def _data_dir(explicit: str | Path | None, from_config: str | None) -> Path | None:
-    """The explicit folder, else the training folder if it exists here, else the default."""
+    """The explicit folder, else the training folder if it exists here, else the default (with a warning)."""
     if explicit:
         return Path(explicit)
     if from_config and (Path(from_config) / "metadata.csv").exists():
         return Path(from_config)
+    if from_config:
+        print(f"Warning: the training data folder {from_config} is not on this machine; using {nih_processed_dir()} "
+              "(pass --data to choose another)")
     return None
+
+
+def check_same_data(data, cfg: dict, run_name: str) -> None:
+    """Fail if this data folder is not the one the run was trained on (different number of training images)."""
+    expected = cfg.get("n_train")
+    if expected is None:
+        return
+    actual = len(data.rows("train", cfg.get("train_subset")))
+    if actual != expected:
+        raise ValueError(
+            f"{data.directory} does not match the data {run_name} was trained on ({actual:,} training images "
+            f"here, {expected:,} during training); pass --data with the right folder"
+        )
 
 
 def evaluate_run(
@@ -45,6 +62,7 @@ def evaluate_run(
     data = load_processed(
         _data_dir(data_dir, cfg.get("data_dir")), image_size=cfg.get("image_size"), require_images=USES_IMAGES[model_name]
     )
+    check_same_data(data, cfg, run_dir.name)
     device = device or get_device()
 
     model = build_model(model_name, pretrained=False)

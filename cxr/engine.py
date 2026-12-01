@@ -99,8 +99,10 @@ def train_one_epoch(
     model, loader, criterion, optimizer, scheduler, scaler, device, use_amp, augment, n_steps, log, log_every=200
 ) -> float:
     model.train()
-    total = torch.zeros((), device=device)
-    count = 0
+    total = torch.zeros((), device=device)  # sum of finite losses x batch size
+    counted = torch.zeros((), device=device)  # images in steps with a finite loss
+    bad_steps = torch.zeros((), dtype=torch.int64, device=device)
+    images_seen = 0
     start = time.time()
     for step, (images, labels, meta, _rows) in enumerate(loader):
         if step >= n_steps:
@@ -113,15 +115,21 @@ def train_one_epoch(
         loss = criterion(logits.float(), labels)
         optimizer.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
-        scaler.step(optimizer)
+        scaler.step(optimizer)  # with mixed precision, steps with inf/NaN gradients are skipped
         scaler.update()
         scheduler.step()
-        total += loss.detach() * len(labels)
-        count += len(labels)
+        value = loss.detach()
+        finite = torch.isfinite(value)
+        total += torch.where(finite, value, torch.zeros_like(value)) * len(labels)
+        counted += finite * len(labels)
+        bad_steps += (~finite).long()
+        images_seen += len(labels)
         if log_every and (step + 1) % log_every == 0:
-            speed = count / (time.time() - start)
-            log(f"  step {step + 1}/{n_steps}  loss {(total / count).item():.4f}  {speed:.0f} images/s")
-    return (total / max(count, 1)).item()
+            speed = images_seen / (time.time() - start)
+            log(f"  step {step + 1}/{n_steps}  loss {(total / counted.clamp(min=1)).item():.4f}  {speed:.0f} images/s")
+    if bad_steps.item():
+        log(f"  {bad_steps.item()} step(s) had a non-finite loss")
+    return (total / counted).item() if counted.item() else float("nan")
 
 
 def _rng_state() -> dict:
@@ -179,6 +187,12 @@ def fit(
         make_dataset(data, val_rows, uses_images), 2 * cfg.batch_size, shuffle=False, num_workers=workers, pin_memory=pin
     )
     n_steps = len(train_loader) if cfg.max_steps_per_epoch is None else min(len(train_loader), cfg.max_steps_per_epoch)
+    val_positives = data.labels[val_rows].sum(axis=0)
+    if not ((val_positives > 0) & (val_positives < len(val_rows))).any():
+        raise ValueError(
+            "No finding has both positive and negative validation images, so validation AUROC (used for early "
+            "stopping) is undefined; use a larger --val-subset"
+        )
 
     pos_weight = compute_pos_weight(data.labels[train_rows], cfg.pos_weight_max)
     criterion = nn.BCEWithLogitsLoss(pos_weight=torch.from_numpy(pos_weight).to(device))
@@ -192,7 +206,9 @@ def fit(
     state = {"epoch": 0, "best_val_auroc": -math.inf, "best_epoch": 0, "epochs_without_improvement": 0, "history": []}
     last_path, best_path = run_dir / "last.pt", run_dir / "best.pt"
     if resume and last_path.exists():
-        checkpoint = torch.load(last_path, map_location=device, weights_only=False)
+        # Load on the CPU: the saved RNG states must stay CPU tensors. load_state_dict moves weights and
+        # optimizer state to the model's device.
+        checkpoint = torch.load(last_path, map_location="cpu", weights_only=False)
         changed = {
             key: (checkpoint["config"].get(key), getattr(cfg, key))
             for key in RESUME_MUST_MATCH
@@ -213,7 +229,7 @@ def fit(
             **asdict(cfg),
             "num_workers": workers,
             "device": str(device),
-            "data_dir": str(data.directory),
+            "data_dir": str(Path(data.directory).resolve()),
             "n_train": len(train_rows),
             "n_val": len(val_rows),
             "steps_per_epoch": n_steps,
@@ -232,6 +248,11 @@ def fit(
             model, train_loader, criterion, optimizer, scheduler, scaler, device, use_amp, cfg.augment, n_steps, log
         )
         val_probs, rows = predict(model, val_loader, device, use_amp)
+        if not np.isfinite(val_probs).all():  # checked before saving, so last.pt keeps the previous epoch
+            raise FloatingPointError(
+                f"{run_dir.name}: the model output NaN or inf after epoch {epoch + 1}, so training diverged. "
+                "last.pt still holds the previous epoch; start a new run (new --run-name) with a lower --lr."
+            )
         val_aurocs = per_label_auroc(data.labels[rows], val_probs)
         val_mean = float(nanmean(val_aurocs))
         state["epoch"] = epoch + 1

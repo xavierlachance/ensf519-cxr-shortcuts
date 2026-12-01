@@ -110,6 +110,24 @@ class PatientBootstrap:
         return out
 
 
+def defined_labels(labels: np.ndarray, mask: np.ndarray | None = None) -> np.ndarray:
+    """Labels whose AUROC is defined on these rows: at least one positive and one negative image."""
+    y = np.asarray(labels if mask is None else labels[mask]).astype(bool)
+    positives = y.sum(axis=0)
+    return (positives > 0) & (positives < len(y))
+
+
+def bootstrap_means(samples: np.ndarray, used: np.ndarray) -> np.ndarray:
+    """Mean AUROC over the `used` labels for each resample ([..., n_boot, n_labels] -> [..., n_boot]).
+
+    A resample in which one of these labels has no positive (or no negative) image gives NaN instead of a
+    mean over fewer labels, so every bootstrap mean covers the same labels as the point estimate. NaN
+    resamples are ignored by percentile_ci; count them with np.isnan."""
+    if not used.any():
+        return np.full(samples.shape[:-1], np.nan)
+    return samples[..., used].mean(axis=-1)
+
+
 def percentile_ci(samples: np.ndarray, level: float = 0.95) -> tuple[float, float]:
     tail = 100 * (1 - level) / 2
     with warnings.catch_warnings():
@@ -121,19 +139,26 @@ def percentile_ci(samples: np.ndarray, level: float = 0.95) -> tuple[float, floa
 def evaluate_predictions(
     labels: np.ndarray, probs: np.ndarray, patient_ids: np.ndarray, views: np.ndarray, n_boot: int = 1000, seed: int = 0
 ) -> dict:
-    """Per-label and mean AUROC on all images and inside AP and PA images, with 95% bootstrap CIs."""
+    """Per-label and mean AUROC on all images and inside AP and PA images, with 95% bootstrap CIs.
+
+    The mean covers the labels with positive and negative images in that subset (n_labels); bootstrap
+    resamples in which one of them has no positive image are left out (bootstrap_dropped)."""
     boot = PatientBootstrap(patient_ids, n_boot, seed) if n_boot else None
     result = {}
     for stratum, mask in strata_masks(views).items():
         values = per_label_auroc(labels, probs, mask)
+        used = defined_labels(labels, mask)
         entry = {
             "n_images": int(mask.sum()),
-            "mean_auroc": float(nanmean(values)),
+            "n_labels": int(used.sum()),
+            "mean_auroc": float(values[used].mean()) if used.any() else float("nan"),
             "per_label": {label: float(v) for label, v in zip(LABELS, values)},
         }
         if boot is not None:
             samples = boot.per_label(labels, probs, mask)
-            entry["mean_auroc_ci"] = percentile_ci(nanmean(samples, axis=1))
-            entry["per_label_ci"] = {label: percentile_ci(samples[:, j]) for j, label in enumerate(LABELS)}
+            means = bootstrap_means(samples, used)
+            entry["mean_auroc_ci"] = percentile_ci(means)
+            entry["bootstrap_dropped"] = int(np.isnan(means).sum())
+            entry["per_label_ci"] = {label: percentile_ci(samples[:, j]) for j, label in zip(range(samples.shape[1]), LABELS)}
         result[stratum] = entry
     return result
