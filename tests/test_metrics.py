@@ -1,0 +1,70 @@
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from sklearn.metrics import roc_auc_score
+
+from cxr.metrics import PatientBootstrap, auroc, evaluate_predictions, per_label_auroc, view_only_auroc
+
+
+def test_auroc_matches_sklearn_with_ties():
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        y = rng.random(300) < 0.2
+        scores = np.round(rng.random(300) + 0.3 * y, 1)  # rounding creates many ties
+        assert auroc(y, scores) == pytest.approx(roc_auc_score(y, scores), abs=1e-12)
+
+
+def test_auroc_single_class_is_nan():
+    assert np.isnan(auroc(np.zeros(10), np.arange(10)))
+    assert np.isnan(auroc(np.ones(10), np.arange(10)))
+
+
+def test_weighted_auroc_equals_duplicating_samples():
+    rng = np.random.default_rng(1)
+    y = rng.random(200) < 0.3
+    scores = np.round(rng.random(200), 2)
+    weights = rng.integers(0, 4, 200)
+    expected = roc_auc_score(np.repeat(y, weights), np.repeat(scores, weights))
+    assert auroc(y, scores, sample_weight=weights) == pytest.approx(expected, abs=1e-12)
+
+
+def test_patient_bootstrap():
+    rng = np.random.default_rng(2)
+    patients = np.repeat(np.arange(50), rng.integers(1, 5, 50))
+    labels = (rng.random((len(patients), 3)) < 0.3).astype(np.uint8)
+    probs = 0.4 * labels + rng.random(labels.shape)
+
+    boot = PatientBootstrap(patients, n_boot=200, seed=0)
+    assert np.all(boot.counts.sum(axis=1) == 50)  # each resample draws 50 patients
+    weights = boot.sample_weights(0)
+    for p in np.unique(patients):
+        assert len(set(weights[patients == p])) == 1  # a patient's images are drawn together
+
+    samples = boot.per_label(labels, probs)
+    assert samples.shape == (200, 3)
+    b = 7  # one resample equals the AUROC of the explicitly resampled data
+    expected = per_label_auroc(np.repeat(labels, boot.sample_weights(b).astype(int), axis=0),
+                               np.repeat(probs, boot.sample_weights(b).astype(int), axis=0))
+    assert np.allclose(samples[b], expected)
+    assert np.array_equal(samples, PatientBootstrap(patients, n_boot=200, seed=0).per_label(labels, probs))
+
+
+def test_evaluate_predictions_structure():
+    rng = np.random.default_rng(3)
+    n = 400
+    labels = (rng.random((n, 14)) < 0.2).astype(np.uint8)
+    probs = 0.5 * labels + rng.random((n, 14))
+    views = np.where(rng.random(n) < 0.4, "AP", "PA")
+    result = evaluate_predictions(labels, probs, np.arange(n) // 2, views, n_boot=100)
+    assert set(result) == {"all", "AP", "PA"}
+    assert result["AP"]["n_images"] + result["PA"]["n_images"] == n
+    low, high = result["all"]["mean_auroc_ci"]
+    assert low <= result["all"]["mean_auroc"] <= high
+    assert len(result["all"]["per_label"]) == 14
+
+
+def test_view_only_auroc():
+    views = np.array(["AP", "AP", "PA", "PA"])
+    labels = np.array([[1, 0], [1, 1], [0, 0], [0, 1]])
+    assert view_only_auroc(labels, views).tolist() == [1.0, 0.5]

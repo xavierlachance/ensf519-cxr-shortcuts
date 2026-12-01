@@ -1,0 +1,4 @@
+# LF line endings everywhere, so shell scripts copied from Windows still run on TALC.
+* text=auto eol=lf
+*.png binary
+*.pdf binary

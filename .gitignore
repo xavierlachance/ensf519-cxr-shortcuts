@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+.pytest_cache/
+
+# Datasets and training outputs (large; shared outside git)
+data/
+outputs/
+
+*.zip
+*.pt
+*.npy
+*.npz
+*.part
