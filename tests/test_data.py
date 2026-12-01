@@ -80,11 +80,24 @@ def test_preprocess_images_from_archive(tmp_path):
             info = tarfile.TarInfo(f"images/{name}")
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
+        stray = b"not an image"
+        info = tarfile.TarInfo("images/run_me.bat")  # unexpected entries are reported, never written to disk
+        info.size = len(stray)
+        tar.addfile(info, io.BytesIO(stray))
+        link = tarfile.TarInfo("images/00000004_000.png")
+        link.type, link.linkname = tarfile.SYMTYPE, "../../outside.png"
+        tar.addfile(link)
     image_ids = ["00000001_000.png", "00000002_000.png", "00000003_000.png"]  # 99999999 is not in the metadata
-    path = preprocess_images(raw, out, image_ids, size=16, workers=2)
+    path, report = preprocess_images(raw, out, image_ids, size=16, workers=2)
     images = np.load(path)
     assert images.shape == (3, 16, 16)
     assert [int(images[i].mean()) for i in range(3)] == [10, 128, 250]
+    assert report["images_read"] == 3 and report["not_in_metadata"] == 1
+    assert sorted(report["unexpected"]) == [
+        "images_001.tar.gz: images/00000004_000.png (symlink)",
+        "images_001.tar.gz: images/run_me.bat (file)",
+    ]
+    assert sorted(p.name for p in tmp_path.rglob("*")) == sorted(["raw", "processed", "images_001.tar.gz", "images_16.npy"])
 
     with pytest.raises(SystemExit, match="not found"):
         preprocess_images(raw, out, [*image_ids, "00000004_000.png"], size=16, workers=1)

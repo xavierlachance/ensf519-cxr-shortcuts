@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import io
 import os
+import re
 import tarfile
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -27,6 +28,7 @@ from cxr.metadata import build_metadata, read_bboxes
 from cxr.utils import save_json
 
 PNG_CHUNK = 2000  # PNG files per task when reading extracted folders
+EXPECTED_IMAGE_NAME = re.compile(r"^\d{8}_\d{3}\.png$")  # NIH image ids: <patient>_<follow-up>.png
 
 _worker: dict = {}
 
@@ -51,36 +53,65 @@ def _init_worker(out_path: str, row_of: dict[str, int], size: int) -> None:
     _worker["size"] = size
 
 
-def _process_archive(archive: str) -> list[int]:
+def _member_kind(member: tarfile.TarInfo) -> str:
+    if member.isfile():
+        return "file"
+    if member.issym():
+        return "symlink"
+    if member.islnk():
+        return "hard link"
+    return "special file"
+
+
+def _new_report() -> dict:
+    return {"rows": [], "unexpected": [], "not_in_metadata": 0}
+
+
+def _process_archive(archive: str) -> dict:
+    """Resize every X-ray PNG of one archive into the shared array. Archive entries are only read in memory
+    (nothing is extracted to disk or executed); entries that are not regular files named like
+    00000001_000.png are skipped and reported."""
     images, row_of, size = _worker["images"], _worker["row_of"], _worker["size"]
-    filled = []
+    report = _new_report()
     with tarfile.open(archive, mode="r|gz") as tar:
         for member in tar:
-            if not member.isfile() or not member.name.lower().endswith(".png"):
+            if member.isdir():
                 continue
-            row = row_of.get(os.path.basename(member.name))
+            image_id = os.path.basename(member.name)
+            if not member.isfile() or not EXPECTED_IMAGE_NAME.match(image_id):
+                report["unexpected"].append(f"{os.path.basename(archive)}: {member.name} ({_member_kind(member)})")
+                continue
+            row = row_of.get(image_id)
             if row is None:
+                report["not_in_metadata"] += 1
                 continue
             images[row] = to_gray_resized(tar.extractfile(member).read(), size)
-            filled.append(row)
+            report["rows"].append(row)
     images.flush()
-    return filled
+    return report
 
 
-def _process_pngs(paths: list[str]) -> list[int]:
+def _process_pngs(paths: list[str]) -> dict:
     images, row_of, size = _worker["images"], _worker["row_of"], _worker["size"]
-    filled = []
+    report = _new_report()
     for path in paths:
-        row = row_of.get(os.path.basename(path))
+        image_id = os.path.basename(path)
+        if not EXPECTED_IMAGE_NAME.match(image_id):
+            report["unexpected"].append(path)
+            continue
+        row = row_of.get(image_id)
         if row is None:
+            report["not_in_metadata"] += 1
             continue
         images[row] = to_gray_resized(Path(path).read_bytes(), size)
-        filled.append(row)
+        report["rows"].append(row)
     images.flush()
-    return filled
+    return report
 
 
-def preprocess_images(raw_dir: Path, out_dir: Path, image_ids: list[str], size: int, workers: int) -> Path:
+def preprocess_images(raw_dir: Path, out_dir: Path, image_ids: list[str], size: int, workers: int) -> tuple[Path, dict]:
+    """Write images_<size>.npy in the order of image_ids. Returns its path and a content report: images read,
+    unexpected archive entries (skipped) and images that are not in the metadata (skipped)."""
     archives = sorted(str(p) for p in raw_dir.glob("images_*.tar.gz"))
     if archives:
         function, tasks = _process_archive, archives
@@ -98,15 +129,20 @@ def preprocess_images(raw_dir: Path, out_dir: Path, image_ids: list[str], size: 
     del array
     row_of = {image_id: row for row, image_id in enumerate(image_ids)}
     filled = np.zeros(len(image_ids), dtype=bool)
+    report = {"images_read": 0, "unexpected": [], "not_in_metadata": 0}
     with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker, initargs=(str(partial), row_of, size)) as pool:
         futures = [pool.submit(function, task) for task in tasks]
         for future in tqdm(as_completed(futures), total=len(futures), desc="images"):
-            filled[future.result()] = True
+            result = future.result()
+            filled[result["rows"]] = True
+            report["images_read"] += len(result["rows"])
+            report["unexpected"] += result["unexpected"]
+            report["not_in_metadata"] += result["not_in_metadata"]
     missing = int((~filled).sum())
     if missing:
         raise SystemExit(f"{missing} of {len(image_ids)} images were not found (missing archives?). Kept {partial}.")
     partial.replace(out_path)
-    return out_path
+    return out_path, report
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -135,7 +171,21 @@ def main(argv: list[str] | None = None) -> None:
 
     if not args.metadata_only:
         start = time.time()
-        path = preprocess_images(raw_dir, out_dir, metadata["image_id"].tolist(), args.size, args.workers)
+        path, report = preprocess_images(raw_dir, out_dir, metadata["image_id"].tolist(), args.size, args.workers)
+        info["content_check"] = {
+            "images_read": report["images_read"],
+            "unexpected_entries": len(report["unexpected"]),
+            "unexpected_examples": report["unexpected"][:20],
+            "images_not_in_metadata": report["not_in_metadata"],
+        }
+        if report["unexpected"]:
+            print(f"Warning: skipped {len(report['unexpected'])} unexpected entries (never written to disk), e.g.:")
+            for entry in report["unexpected"][:10]:
+                print(f"  {entry}")
+        else:
+            print(f"Content check: all {report['images_read']:,} entries read were X-ray PNGs with the expected names")
+        if report["not_in_metadata"]:
+            print(f"Note: {report['not_in_metadata']} images are not in metadata.csv and were skipped")
         info["images_file"] = path.name
         info["image_size"] = args.size
         info["image_seconds"] = round(time.time() - start, 1)

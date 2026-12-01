@@ -15,7 +15,8 @@ The Indiana second-hospital test (RQ3) is a nice-to-have and is out of scope for
 |---|---|
 | Done | Data download and preprocessing, the 5 models, training with checkpoints and resume, evaluation (AUROC overall and inside AP and PA images, patient-level bootstrap CIs), results tables, TALC and Colab scripts, tests |
 | First result | Metadata-only baseline: test mean AUROC **0.603** [95% CI 0.592–0.614] over 3 seeds; Baltruschat et al. report 0.61 |
-| Next | Download and preprocess the images, run a TALC pilot, then the must-have runs (A, B, C, C without view × 3 seeds) |
+| Data | Images downloaded and preprocessed on Xavier's PC (`data/nih/processed/`, 5.6 GB); not yet on TALC |
+| Next | Copy the preprocessed data to TALC, run a TALC pilot, then the must-have runs (A, B, C, C without view × 3 seeds) |
 | If time | Should-haves: shortcut tests T1–T5, heatmaps vs radiologist boxes |
 
 ## Repository layout
@@ -64,7 +65,7 @@ python -m cxr.download                   # + images_001…012.tar.gz, about 45 G
 python -m cxr.preprocess                 # -> data/nih/processed/: metadata.csv, bbox.csv, images_224.npy (5.6 GB)
 ```
 
-Preprocessing reads the PNGs straight out of the archives, converts them to grayscale and resizes them to 224×224 (antialiased) into one uint8 array. That array plus `metadata.csv` is all training needs, so after preprocessing only those files (5.6 GB) have to be copied to TALC or Google Drive. If NIH's Box is slow, the Kaggle mirror `nih-chest-xrays/data` works too: put its extracted folders in `data/nih/raw/`.
+Preprocessing reads the PNGs straight out of the archives, converts them to grayscale and resizes them to 224×224 (antialiased) into one uint8 array. Nothing in the archives is extracted to disk or run. Entries that are not regular files named like `00000001_000.png` are skipped and reported in `preprocess_info.json`. On an 8-core desktop the download took about 7 minutes (3 parallel `--archives` runs) and preprocessing 2.7 minutes. Every archive entry was an expected X-ray PNG. That array plus `metadata.csv` is all training needs, so after preprocessing only those files (5.6 GB) have to be copied to TALC or Google Drive. If NIH's Box is slow, the Kaggle mirror `nih-chest-xrays/data` works too: put its extracted folders in `data/nih/raw/`.
 
 Checked against the proposal's Table 1: 112,120 images from 30,805 patients, 60.0% PA / 40.0% AP. Splits:
 
@@ -158,4 +159,6 @@ The setup steps are in the notebook.
   - The view alone ranks Edema with AUROC 0.75 and Hernia with 0.70 (PA direction). See `00_data_exploration.ipynb`.
 - **Baseline:** about 0.60 mean AUROC overall, but only about 0.55 inside AP-only or PA-only images. Much of what patient information "predicts" comes from the view itself.
 - **Boxes:** all 984 radiologist boxes are on test images.
+- **Near-blank images:** two images are almost blank already in NIH's original files: `00007160_002.png` (train) and `00010007_121.png` (test). They are kept so the official test set stays as published.
+- **Text markers:** many AP images carry burned-in "PORTABLE" / "AP" text markers, one of the possible shortcuts.
 - **AI use:** Claude Code helped write this code scaffold (for the course's AI-use declaration).
