@@ -54,7 +54,7 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then from
 
 ```bash
 uv sync --extra cpu      # or --extra cuda on a machine with an NVIDIA GPU (PyTorch for CUDA 12.6)
-uv run pytest            # 61 tests
+uv run pytest            # 64 tests
 ```
 
 Run commands with `uv run python -m cxr.<command>`, or activate `.venv` first. On TALC, see [TALC](#talc) below.
@@ -127,7 +127,7 @@ The tests of the proposal's Table 3 that need no retraining, run on trained mode
 bash talc/submit_shortcuts.sh          # on TALC: one GPU job per run (A_s0 ... B_s2; RUNS="B_s0" to choose)
 python -m cxr.shortcuts all --run outputs/runs/B_s0   # the same for one run, anywhere (minutes on a GPU)
 python -m cxr.shortcuts view-probe     # T3a from pixels: once, any CPU (needs no model)
-python -m cxr.summarize                # T2a numbers: "B+border - B" rows in comparisons.csv
+python -m cxr.summarize                # T2a numbers: "B+border - B" rows in comparisons.csv (masked AUROC in edited_images.csv)
 python -m cxr.shortcuts report         # outputs/results/shortcuts.md + shortcuts_*.csv, assets/shortcuts_*.png
 ```
 

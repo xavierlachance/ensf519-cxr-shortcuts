@@ -6,7 +6,8 @@
 Runs are grouped into experiments by folder name without the seed: B_s0, B_s1 and B_s2 form experiment "B";
 B_T5_s0 would form "B_T5". All runs of an experiment must have the same settings and different seeds.
 Predictions on edited test images (python -m cxr.evaluate --mask border writes test_border_preds.npz) form
-the experiment "<exp>+border", compared with "<exp>" on the same seeds (shortcut test T2a).
+the experiment "<exp>+border", compared with "<exp>" on the same seeds (shortcut test T2a). Such experiments
+are tests, not models: their AUROC goes into edited_images.csv, not summary.csv, per_label.csv or the figure.
 
 For each experiment, AUROC is averaged over seeds. The 95% CI comes from a patient-level bootstrap of the
 test set, where each resample averages the seeds; the same resamples are used for every experiment, so
@@ -14,7 +15,7 @@ differences are paired. A difference "counts" only if its CI excludes zero. Mean
 positive and negative images in that subset (n_labels); resamples in which one of them has no positive
 image are left out (boot_dropped).
 
-Writes outputs/results/{summary,per_label,comparisons,view_only}.csv, a markdown report
+Writes outputs/results/{summary,edited_images,per_label,comparisons,view_only}.csv, a markdown report
 outputs/results/results.md and the figure assets/auroc_by_view.png.
 """
 
@@ -96,10 +97,36 @@ def load_runs(directory: Path, split: str = "test", include_subsets: bool = Fals
         run_name = config_path.parent.name
         settings = {k: cfg.get(k) for k in EXPERIMENT_KEYS}
         for preds_path, variant in files:
+            if variant:
+                check_same_checkpoint(config_path.parent, split, variant)
             with np.load(preds_path) as f:
                 preds = {key: f[key] for key in f.files}
             experiment = experiment_name(run_name) + (f"+{variant}" if variant else "")
             runs.setdefault(experiment, []).append({"name": run_name, "seed": cfg["seed"], "settings": settings, **preds})
+    check_experiments(runs, directory)
+    return runs
+
+
+def check_same_checkpoint(run_dir: Path, split: str, variant: str) -> None:
+    """Predictions on edited images are compared with the run's normal predictions, so both must come from the
+    same weights (cxr.evaluate records the checkpoint in <split>[_<variant>]_metrics.json)."""
+    paths = [run_dir / f"{split}_metrics.json", run_dir / f"{split}_{variant}_metrics.json"]
+    if not all(p.exists() for p in paths):
+        return
+    before, edited = (load_json(p).get("checkpoint") for p in paths)
+
+    def weights(record: dict) -> tuple:  # file and epoch, as cxr.evaluate.same_checkpoint compares them
+        return record.get("file"), record.get("epoch")
+
+    if before is not None and edited is not None and weights(before) != weights(edited):
+        raise SystemExit(
+            f"{run_dir.name}: {paths[1].name} comes from checkpoint {edited} but {paths[0].name} from {before}; "
+            f"evaluate both with the same --checkpoint."
+        )
+
+
+def check_experiments(runs: dict[str, list[dict]], directory: Path) -> None:
+    """Fail if an experiment repeats a seed or mixes settings. Each run is a dict with name, seed and settings."""
     for experiment, items in runs.items():
         seeds = [r["seed"] for r in items]
         if len(set(seeds)) != len(seeds):
@@ -113,7 +140,6 @@ def load_runs(directory: Path, split: str = "test", include_subsets: bool = Fals
                     f"{first['name']} and {run['name']} are grouped as experiment {experiment!r} but have different "
                     f"settings {changed}. Rename one of the folders (e.g. B_lr1e-4_s0) or move it out of {directory}."
                 )
-    return runs
 
 
 def markdown_table(df: pd.DataFrame, floatfmt: str = ".4f") -> str:
@@ -169,9 +195,12 @@ def summarize(
         resampled = np.mean([samples[model, s, stratum] for s in seeds], axis=0)
         return float(np.mean(seed_means)), bootstrap_means(resampled, used[stratum]), seed_means
 
-    summary, per_label, boot_means, point_means = [], [], {}, {}
+    # Experiments on edited images ("B+border") are not models: they go into their own table (edited_images.csv)
+    # and the comparisons, not into the model summary, per-finding table and figure.
+    summary, edited, per_label, boot_means, point_means = [], [], [], {}, {}
     seeds_of = {model: sorted(r["seed"] for r in runs[model]) for model in models}
     for model in models:
+        is_model = base_experiment(model) == model
         items = sorted(runs[model], key=lambda r: r["seed"])
         for stratum in STRATA:
             mask = masks[stratum]
@@ -179,7 +208,7 @@ def summarize(
                 model, seeds_of[model], stratum
             )
             low, high = percentile_ci(boot_means[model, stratum])
-            summary.append(
+            (summary if is_model else edited).append(
                 {
                     "model": model,
                     "stratum": stratum,
@@ -193,6 +222,8 @@ def summarize(
                     "boot_dropped": int(np.isnan(boot_means[model, stratum]).sum()),
                 }
             )
+            if not is_model:
+                continue
             label_means = nanmean(np.stack([point[model, s, stratum] for s in seeds_of[model]]), axis=0)
             per_label += [
                 {"model": model, "stratum": stratum, "label": label, "auroc": float(label_means[j])}
@@ -230,9 +261,14 @@ def summarize(
 
     view_only = view_only_auroc(labels, views)
     either_way = np.maximum(view_only, 1 - view_only)  # AP may signal a finding, or PA may (e.g. Hernia)
+    summary_columns = [
+        "model", "stratum", "n_seeds", "n_images", "n_labels", "mean_auroc", "sd_over_seeds", "ci_low", "ci_high",
+        "boot_dropped",
+    ]
     tables = {
-        "summary": pd.DataFrame(summary),
-        "per_label": pd.DataFrame(per_label),
+        "summary": pd.DataFrame(summary, columns=summary_columns),
+        "edited_images": pd.DataFrame(edited, columns=summary_columns),
+        "per_label": pd.DataFrame(per_label, columns=["model", "stratum", "label", "auroc"]),
         "comparisons": pd.DataFrame(
             comparisons, columns=["comparison", "stratum", "difference", "ci_low", "ci_high", "ci_excludes_zero"]
         ),
@@ -248,7 +284,8 @@ def summarize(
     for name, table in tables.items():
         table.to_csv(out_dir / f"{name}.csv", index=False)
     _write_markdown(tables, runs, out_dir / "results.md", split, n_boot)
-    _plot(tables["summary"], assets_dir / "auroc_by_view.png")
+    if len(tables["summary"]):
+        _plot(tables["summary"], assets_dir / "auroc_by_view.png")
     return tables
 
 
@@ -263,7 +300,11 @@ def _write_markdown(tables: dict[str, pd.DataFrame], runs: dict, path: Path, spl
         "## Mean AUROC over the findings",
         "Each mean covers the `n_labels` findings with positive and negative images in that subset; "
         "`boot_dropped` resamples were left out because one of those findings had no positive image in them.",
-        markdown_table(tables["summary"]),
+        markdown_table(tables["summary"]) if len(tables["summary"]) else "_No model evaluated on unedited images._",
+        *(
+            ["## Mean AUROC on edited test images (shortcut tests, not models)", markdown_table(tables["edited_images"])]
+            if len(tables["edited_images"]) else []
+        ),
         "## Paired differences (counts only if the CI excludes zero)",
         "`<exp>+border - <exp>` is shortcut test T2a: the same runs with the border and corners of the test images "
         "blacked out, minus without (only seeds evaluated both ways). A fall whose CI excludes zero means the "

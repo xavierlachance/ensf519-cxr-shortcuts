@@ -408,7 +408,7 @@ def pixel_view_probe(data: ProcessedData, n_train: int = PROBE_TRAIN_IMAGES, n_b
 
 def summarize_by_finding(df: pd.DataFrame, columns: list[str], n_boot: int = 1000, seed: int = 0) -> pd.DataFrame:
     """Mean of each column over all boxes and per finding, with 95% patient-level bootstrap CIs (the same
-    resamples for every finding and column)."""
+    resamples for every finding and column). With n_boot=0 the CI columns are there but NaN."""
     boot = PatientBootstrap(df["patient_id"].to_numpy(), n_boot, seed) if n_boot else None
     groups = [("all", np.ones(len(df), dtype=bool))]
     groups += [(label, (df["label"] == label).to_numpy()) for label in LABELS if (df["label"] == label).any()]
@@ -420,8 +420,8 @@ def summarize_by_finding(df: pd.DataFrame, columns: list[str], n_boot: int = 100
         for column in columns:
             values = df[column].to_numpy(dtype=np.float64)
             entry[column] = float(nanmean(values[mask]))
-            if boot is not None:
-                entry[f"{column}_ci_low"], entry[f"{column}_ci_high"] = percentile_ci(boot.means(values, mask))
+            ci = percentile_ci(boot.means(values, mask)) if boot is not None else (np.nan, np.nan)
+            entry[f"{column}_ci_low"], entry[f"{column}_ci_high"] = ci
         out.append(entry)
     return pd.DataFrame(out)
 
@@ -491,10 +491,11 @@ def _print_probe(test: str, result: dict) -> None:
 
 
 def _shortcut_runs(directory: Path, include_subsets: bool = False) -> dict[str, list[Path]]:
-    """Run folders with any shortcut output, grouped by experiment (folder name without the seed), by seed."""
-    from cxr.summarize import experiment_name
+    """Run folders with any shortcut output, grouped by experiment (folder name without the seed), by seed.
+    Fails, as cxr.summarize does, if an experiment repeats a seed or mixes training settings."""
+    from cxr.summarize import EXPERIMENT_KEYS, check_experiments, experiment_name
 
-    groups: dict[str, list[tuple[int, Path]]] = {}
+    groups: dict[str, list[dict]] = {}
     outputs = ("box_occlusion.csv", "gradcam_boxes.csv", "view_probe_features.npz")
     for config_path in sorted(Path(directory).glob("*/config.json")):
         run_dir = config_path.parent
@@ -503,12 +504,11 @@ def _shortcut_runs(directory: Path, include_subsets: bool = False) -> dict[str, 
         cfg = load_json(config_path)
         if cfg.get("train_subset") and not include_subsets:
             continue
-        groups.setdefault(experiment_name(run_dir.name), []).append((cfg["seed"], run_dir))
-    for experiment, items in groups.items():
-        seeds = [s for s, _ in items]
-        if len(set(seeds)) != len(seeds):
-            raise SystemExit(f"Experiment {experiment!r} has several runs with the same seed; remove the duplicates.")
-    return {exp: [d for _, d in sorted(items)] for exp, items in groups.items()}
+        groups.setdefault(experiment_name(run_dir.name), []).append(
+            {"name": run_dir.name, "seed": cfg["seed"], "settings": {k: cfg.get(k) for k in EXPERIMENT_KEYS}, "dir": run_dir}
+        )
+    check_experiments(groups, directory)
+    return {exp: [r["dir"] for r in sorted(items, key=lambda r: r["seed"])] for exp, items in groups.items()}
 
 
 def seed_averaged_boxes(groups: dict[str, list[Path]], filename: str, columns: list[str], n_boot: int, seed: int) -> pd.DataFrame:
@@ -516,16 +516,17 @@ def seed_averaged_boxes(groups: dict[str, list[Path]], filename: str, columns: l
     bootstrap CIs (as cxr.summarize does for AUROC)."""
     tables = []
     for experiment, run_dirs in groups.items():
-        frames = [pd.read_csv(d / filename) for d in run_dirs if (d / filename).exists()]
+        scored = [d for d in run_dirs if (d / filename).exists()]  # runs without this test are left out
+        frames = [pd.read_csv(d / filename) for d in scored]
         if not frames:
             continue
         reference = frames[0]
-        for frame, run_dir in zip(frames[1:], run_dirs[1:]):
+        for frame, run_dir in zip(frames[1:], scored[1:]):
             same = (len(frame) == len(reference) and frame["row"].equals(reference["row"])
                     and frame["label"].equals(reference["label"])
                     and np.allclose(frame[["x", "y", "w", "h"]], reference[["x", "y", "w", "h"]]))
             if not same:
-                raise SystemExit(f"{run_dir.name} scored different boxes than {run_dirs[0].name} ({filename})")
+                raise SystemExit(f"{run_dir.name} scored different boxes than {scored[0].name} ({filename})")
         averaged = reference.copy()
         for column in columns:
             averaged[column] = nanmean(np.stack([f[column].to_numpy(dtype=np.float64) for f in frames]), axis=0)
@@ -653,6 +654,8 @@ def run_report(runs_root: Path, out_dir: Path, assets_dir: Path, n_boot: int = 1
     and the figures assets/shortcuts_boxes.png and assets/shortcuts_gradcam_examples.png."""
     from cxr.summarize import markdown_table
 
+    if n_boot < 1:
+        raise ValueError("run_report needs n_boot >= 1: the evidence table reads every test from its CI")
     groups = _shortcut_runs(runs_root)
     tables = {
         "boxes": seed_averaged_boxes(groups, "box_occlusion.csv", OCCLUSION_COLUMNS, n_boot, seed),
@@ -839,6 +842,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     if args.command == "report":
+        if args.n_boot < 1:
+            parser.error("report needs --n-boot of at least 1: its readings are based on the confidence intervals")
         tables = run_report(args.runs_dir or runs_dir(), args.out, args.assets, args.n_boot, args.seed)
         from cxr.summarize import markdown_table
 

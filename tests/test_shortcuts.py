@@ -21,7 +21,7 @@ from cxr.masks import MASKS, border_keep_mask, masked_share
 from cxr.models import build_model
 from cxr.summarize import summarize
 from cxr.synthetic import BLOB_SIGMA, BOXED_LABELS, blob_centres, make_synthetic
-from cxr.utils import load_json
+from cxr.utils import load_json, save_json
 
 CPU = torch.device("cpu")
 
@@ -94,13 +94,25 @@ def test_border_masking_reveals_a_corner_marker_shortcut(synthetic_dir, tmp_path
     assert masked["all"]["mean_auroc"] < original["all"]["mean_auroc"] - 0.2
 
     tables = summarize(runs, tmp_path / "out", tmp_path / "out", n_boot=100)
-    assert set(tables["summary"]["model"]) == {"A", "A+border"}
+    assert set(tables["summary"]["model"]) == {"A"}
+    assert set(tables["edited_images"]["model"]) == {"A+border"}
     border = tables["comparisons"].set_index("stratum")
     assert set(border["comparison"]) == {"A+border - A"} and list(border.index) == ["all", "AP", "PA"]
     assert border.loc["all", "difference"] < -0.2 and border.loc["all", "ci_excludes_zero"]
 
     with pytest.raises(ValueError, match="Unknown mask"):
         evaluate_run(runs / "A_s0", n_boot=0, device=CPU, mask="lungs")
+
+    # Masked and unmasked predictions must come from the same weights, or 'A+border - A' would mix in the
+    # difference between checkpoints: refused when evaluating, and again by cxr.summarize.
+    with pytest.raises(ValueError, match="checkpoint"):
+        evaluate_run(runs / "A_s0", n_boot=0, device=CPU, mask="border", checkpoint="last")
+    metrics_path = runs / "A_s0" / "test_border_metrics.json"
+    metrics = load_json(metrics_path)
+    metrics["checkpoint"] = {**metrics["checkpoint"], "file": "last.pt"}
+    save_json(metrics, metrics_path)
+    with pytest.raises(SystemExit, match="same --checkpoint"):
+        summarize(runs, tmp_path / "out", tmp_path / "out", n_boot=10)
 
 
 def test_box_occlusion_hurts_more_than_random_patches(shortcut_run):
@@ -158,6 +170,44 @@ def test_report(shortcut_run):
     assert set(evidence["test"]) == {"T2a border masking", "T3a view probe (pixels)", "T3b view probe (frozen features)",
                                      "T4 box vs random masking", "Grad-CAM vs boxes"}
     assert "Note:" not in (out / "shortcuts.md").read_text(encoding="utf-8")  # comparisons.csv is up to date
+    with pytest.raises(SystemExit):  # the readings need CIs: refused with a message, not a KeyError
+        shortcuts.main(["report", "--runs-dir", str(shortcut_run["run"].parent), "--out", str(out), "--n-boot", "0"])
+
+
+def test_summary_without_bootstrap_keeps_the_ci_columns():
+    df = pd.DataFrame({"patient_id": [1, 1, 2], "label": ["Mass", "Mass", "Nodule"], "extra": [0.1, 0.2, 0.3]})
+    summary = shortcuts.summarize_by_finding(df, ["extra"], n_boot=0)
+    assert list(summary["finding"]) == ["all", "Mass", "Nodule"]
+    assert summary[["extra_ci_low", "extra_ci_high"]].isna().all().all()
+
+
+def _fake_shortcut_run(runs, name: str, seed: int, lr: float = 1e-3, label: str = "Mass") -> None:
+    """A run folder with only what the report reads: config.json and a one-box box_occlusion.csv."""
+    run = runs / name
+    run.mkdir(parents=True)
+    save_json({"model": "A", "seed": seed, "lr": lr}, run / "config.json")
+    row = {"row": 0, "image_id": "x.png", "patient_id": 1, "view": "AP", "label": label, "label_positive": 1,
+           "x": 1.0, "y": 1.0, "w": 5.0, "h": 5.0, "box_share": 0.01, "random_overlap": 0.0,
+           **{column: 0.1 for column in shortcuts.OCCLUSION_COLUMNS}}
+    pd.DataFrame([row]).to_csv(run / "box_occlusion.csv", index=False)
+
+
+def test_report_refuses_runs_with_different_settings(tmp_path):
+    _fake_shortcut_run(tmp_path, "A_s0", 0)
+    _fake_shortcut_run(tmp_path, "A_s1", 1, lr=1e-4)
+    with pytest.raises(SystemExit, match="different settings"):
+        shortcuts._shortcut_runs(tmp_path)
+
+
+def test_box_mismatch_names_the_runs_that_differ(tmp_path):
+    _fake_shortcut_run(tmp_path, "A_s0", 0)
+    _fake_shortcut_run(tmp_path, "A_s1", 1)
+    _fake_shortcut_run(tmp_path, "A_s2", 2, label="Nodule")
+    (tmp_path / "A_s0" / "box_occlusion.csv").rename(tmp_path / "A_s0" / "other.csv")  # A_s0 lacks this test
+    (tmp_path / "A_s0" / "gradcam_boxes.csv").write_text("")  # still a shortcut run
+    groups = shortcuts._shortcut_runs(tmp_path)
+    with pytest.raises(SystemExit, match="A_s2 scored different boxes than A_s1"):
+        shortcuts.seed_averaged_boxes(groups, "box_occlusion.csv", shortcuts.OCCLUSION_COLUMNS, 10, 0)
 
 
 def test_random_regions_and_pixel_bounds():

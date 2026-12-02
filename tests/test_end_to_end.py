@@ -195,7 +195,11 @@ def test_summarize_compares_masked_predictions_on_matched_seeds(synthetic_dir, t
     np.savez(runs / "B_s0" / "test_border_preds.npz", probs=masked, rows=rows, labels=labels.astype(np.uint8),
              patient_id=data.patient_ids[rows], view=data.views[rows].astype("U2"))
     tables = summarize(runs, tmp_path / "out", tmp_path / "out", n_boot=20)
-    assert list(dict.fromkeys(tables["summary"]["model"])) == ["B", "B+border"]
+    # The masked predictions are a test, not a model: kept out of the model tables.
+    assert list(dict.fromkeys(tables["summary"]["model"])) == ["B"]
+    assert set(tables["per_label"]["model"]) == {"B"}
+    assert list(dict.fromkeys(tables["edited_images"]["model"])) == ["B+border"]
+    assert (tmp_path / "out" / "edited_images.csv").exists()
     comparison = tables["comparisons"].set_index("stratum").loc["all"]
     assert comparison["comparison"] == "B+border - B"
     original = np.load(runs / "B_s0" / "test_preds.npz")["probs"]

@@ -92,6 +92,11 @@ def load_run(
     return LoadedRun(run_dir, model, cfg, data, device, info)
 
 
+def same_checkpoint(a: dict, b: dict) -> bool:
+    """Whether two checkpoint records (as in <split>_metrics.json) name the same weights: file and epoch."""
+    return (a.get("file"), a.get("epoch")) == (b.get("file"), b.get("epoch"))
+
+
 def evaluate_run(
     run_dir: str | Path,
     data_dir: str | Path | None = None,
@@ -112,6 +117,15 @@ def evaluate_run(
     if mask is not None:
         if not USES_IMAGES[model_name]:
             raise ValueError(f"{run.name} ({model_name}) does not use images, so a mask changes nothing")
+        # cxr.summarize compares the masked predictions with <split>_preds.npz: both must come from the same weights.
+        unmasked = run.directory / f"{split}_metrics.json"
+        if unmasked.exists():
+            before = load_json(unmasked).get("checkpoint")
+            if before is not None and not same_checkpoint(before, run.checkpoint):
+                raise ValueError(
+                    f"{unmasked} was made with checkpoint {before}, but this masked evaluation would use "
+                    f"{run.checkpoint}; use the same --checkpoint, or evaluate without a mask again first."
+                )
         keep = MASKS[mask](data.image_size)
         keep_tensor = torch.from_numpy(keep).to(device)
 
