@@ -17,7 +17,8 @@ The Indiana second-hospital test (RQ3) is a nice-to-have and is out of scope for
 | First result | Metadata-only baseline: test mean AUROC **0.603** [95% CI 0.592–0.614] over 3 seeds; Baltruschat et al. report 0.61 |
 | Data | Images downloaded and preprocessed on Xavier's PC (`data/nih/processed/`, 5.6 GB); not yet on TALC |
 | Next | Copy the preprocessed data to TALC, run a TALC pilot, then the must-have runs (A, B, C, C without view × 3 seeds) |
-| If time | Should-haves: shortcut tests T1–T5, heatmaps vs radiologist boxes |
+| Shortcut tests | Code for the tests that need no retraining (T2a, T3, T4, Grad-CAM vs boxes) is ready; T3a on the real images: the view is readable from 32×32 thumbnails with AUROC **0.967** [0.963–0.970]. The model-based tests run on TALC once A and B are trained (see [Shortcut tests](#shortcut-tests)) |
+| If time | Shortcut tests that need retraining (T1, T5) and T2b (lungs hidden), after all must-have training |
 
 ## Repository layout
 
@@ -30,6 +31,8 @@ cxr/                     the project package; commands run as `python -m cxr.<co
   train.py               command: train one model (optionally evaluate it too)
   evaluate.py            command: test-set predictions and AUROC with bootstrap CIs
   summarize.py           command: results tables and figure across models and seeds
+  shortcuts.py           command: shortcut tests without retraining (T2a, T3, T4, Grad-CAM) and their report
+  masks.py               the border/corner mask of shortcut test T2a
   metadata.py, data.py   labels, splits, datasets and loaders
   models.py              models A, B, C, C_noview and baseline
   engine.py              training loop, prediction, checkpoints
@@ -37,9 +40,10 @@ cxr/                     the project package; commands run as `python -m cxr.<co
   metrics.py             AUROC, bootstrap, paired comparisons
 talc/                    TALC setup and SLURM scripts
 colab/train_colab.ipynb  backup: train one model on Google Colab
-tests/                   pytest suite (runs on CPU in about 15 s)
+tests/                   pytest suite (runs on CPU in about 30 s)
 00_data_exploration.ipynb  dataset checks vs the proposal, AP vs PA differences
 01_results.ipynb           RQ1 / RQ2 tables and plots from the evaluated runs
+02_shortcut_tests.ipynb    shortcut-test tables and figures (evidence table, T2a, T3, T4, Grad-CAM)
 assets/                  figures for the report
 data/, outputs/          datasets and runs (not in git)
 ```
@@ -50,7 +54,7 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then from
 
 ```bash
 uv sync --extra cpu      # or --extra cuda on a machine with an NVIDIA GPU (PyTorch for CUDA 12.6)
-uv run pytest            # 32 tests
+uv run pytest            # 61 tests
 ```
 
 Run commands with `uv run python -m cxr.<command>`, or activate `.venv` first. On TALC, see [TALC](#talc) below.
@@ -114,6 +118,29 @@ Every analysis after that runs from the saved predictions on any CPU.
 - **Confidence intervals:** 95% patient-level bootstrap (1,000 resamples). The same resamples are used for every model, so model differences are paired. A difference counts only if its CI excludes zero.
 - **Seeds:** AUROC is averaged over the 3 seeds.
 - **View-only reference:** the AUROC of the view alone, for each finding.
+
+## Shortcut tests
+
+The tests of the proposal's Table 3 that need no retraining, run on trained models A and B (3 seeds each). Each test changes one thing, so its result is evidence about one possible shortcut; we claim a shortcut only if two independent tests agree. T1, T5 and T2b need retraining or a segmentation model and wait until all must-have training is done.
+
+```bash
+bash talc/submit_shortcuts.sh          # on TALC: one GPU job per run (A_s0 ... B_s2; RUNS="B_s0" to choose)
+python -m cxr.shortcuts all --run outputs/runs/B_s0   # the same for one run, anywhere (minutes on a GPU)
+python -m cxr.shortcuts view-probe     # T3a from pixels: once, any CPU (needs no model)
+python -m cxr.summarize                # T2a numbers: "B+border - B" rows in comparisons.csv
+python -m cxr.shortcuts report         # outputs/results/shortcuts.md + shortcuts_*.csv, assets/shortcuts_*.png
+```
+
+`all` runs `border`, `boxes`, `gradcam` and `view-probe` (each also works alone) and writes into the run folder: `test_border_preds.npz` / `test_border_metrics.json`, `box_occlusion*.csv`, `gradcam_*.csv`, `gradcam_examples.{npz,png}` and `view_probe_features.{json,npz}`. `report` averages every test over the seeds of each experiment, with 95% patient-level bootstrap CIs, and writes an evidence table (test, hypothesis, statistic with CI, reading). [`02_shortcut_tests.ipynb`](02_shortcut_tests.ipynb) shows the tables and figures.
+
+| Test | What changes | How to read it | Limit |
+|---|---|---|---|
+| T2a border masking | The test images' 8% border strip and 15% corner squares (where "PORTABLE"/"AP" text sits, about 31% of the pixels) are blacked out (`cxr.evaluate --mask border`) | AUROC falls with a CI excluding 0 → the model uses border/corner content. Compare AP with PA | Masked images look unusual, which alone can lower AUROC |
+| T3a / T3b view probe | Standardised logistic regression predicting AP vs PA, trained on 20,000 training images, tested on the 25,596 test images: (a) from 32×32 thumbnails, (b) from the model's frozen pooled features | High AUROC → the image carries the view hint | Shows the hint exists, not that the classifier uses it |
+| T4 box vs random masking | Each of the 984 radiologist boxes is filled with the image's mean grey, and so are 5 random same-size regions that do not overlap it | `extra` = drop for the box − drop for the random regions. Extra ≤ 0 (CI includes 0) → hiding the pathology matters no more than a random patch | 8 findings; 86 boxes are so large that every same-size region overlaps them (least overlap used, counted as `n_random_overlap`) |
+| Grad-CAM vs boxes | Grad-CAM of the boxed finding from the last feature maps (7×7), upsampled | Pointing game (peak inside the box) and share of heat inside the box, against chance (the box's share of the image) | Saliency maps are weak evidence; coarse 7×7 maps |
+
+The synthetic dataset has the same parts (an AP corner marker as a planted shortcut, boxes around the finding blobs), and the tests check each measure against that known answer: a model trained where the marker gives the labels away loses AUROC when the border is masked, masking a box costs far more than a random patch, Grad-CAM peaks fall inside boxes more often than chance, and the pixel probe reads the view.
 
 ## TALC
 

@@ -109,6 +109,28 @@ class PatientBootstrap:
                 out[b0 : b0 + chunk, j] = _weighted_auc(pos, starts, weights)
         return out
 
+    def means(self, values: np.ndarray, mask: np.ndarray | None = None, chunk: int = 100) -> np.ndarray:
+        """Bootstrap means of one value per item (image, box...), aligned with the patient ids given to the
+        constructor: array [n_boot]. Each resample weights an item by how many times its patient was drawn.
+
+        NaN values are left out (as are items outside `mask`); a resample that draws none of the remaining
+        patients gives NaN, which percentile_ci ignores."""
+        values = np.asarray(values, dtype=np.float64)
+        keep = np.isfinite(values)
+        if mask is not None:
+            keep &= np.asarray(mask, dtype=bool)
+        idx = np.flatnonzero(keep)
+        out = np.full(self.n_boot, np.nan)
+        if idx.size == 0:
+            return out
+        patients, v = self.patient_index[idx], values[idx]
+        for b0 in range(0, self.n_boot, chunk):
+            weights = self.counts[b0 : b0 + chunk][:, patients]  # [chunk, n items]
+            totals = weights.sum(axis=1)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                out[b0 : b0 + chunk] = np.where(totals > 0, weights @ v / totals, np.nan)
+        return out
+
 
 def defined_labels(labels: np.ndarray, mask: np.ndarray | None = None) -> np.ndarray:
     """Labels whose AUROC is defined on these rows: at least one positive and one negative image."""

@@ -181,6 +181,29 @@ def test_summarize_rejects_mixed_settings_and_repeated_seeds(synthetic_dir, tmp_
         summarize(repeated, tmp_path / "out", tmp_path / "out", n_boot=20)
 
 
+def test_summarize_compares_masked_predictions_on_matched_seeds(synthetic_dir, tmp_path):
+    """'B+border - B' must use only the seeds evaluated both ways (here seed 0), so both sides are the same model."""
+    from cxr.metrics import per_label_auroc
+
+    data = load_processed(synthetic_dir)
+    runs = tmp_path / "runs"
+    fake_run(runs, "B_s0", data, "B", 0)
+    fake_run(runs, "B_s1", data, "B", 1)
+    rows = data.rows("test")
+    labels = data.labels[rows]
+    masked = np.random.default_rng(7).random((len(rows), 14)).astype(np.float32)
+    np.savez(runs / "B_s0" / "test_border_preds.npz", probs=masked, rows=rows, labels=labels.astype(np.uint8),
+             patient_id=data.patient_ids[rows], view=data.views[rows].astype("U2"))
+    tables = summarize(runs, tmp_path / "out", tmp_path / "out", n_boot=20)
+    assert list(dict.fromkeys(tables["summary"]["model"])) == ["B", "B+border"]
+    comparison = tables["comparisons"].set_index("stratum").loc["all"]
+    assert comparison["comparison"] == "B+border - B"
+    original = np.load(runs / "B_s0" / "test_preds.npz")["probs"]
+    used = (labels.sum(axis=0) > 0) & (labels.sum(axis=0) < len(labels))
+    expected = per_label_auroc(labels, masked)[used].mean() - per_label_auroc(labels, original)[used].mean()
+    assert comparison["difference"] == pytest.approx(expected)
+
+
 def test_resume_refuses_changed_settings(synthetic_dir, tmp_path):
     data = load_processed(synthetic_dir)
     fit(TrainConfig.for_model("A", seed=0, epochs=1, batch_size=32), data, tmp_path / "run", device=CPU, log=quiet)

@@ -103,3 +103,20 @@ def test_view_only_auroc():
     views = np.array(["AP", "AP", "PA", "PA"])
     labels = np.array([[1, 0], [1, 1], [0, 0], [0, 1]])
     assert view_only_auroc(labels, views).tolist() == [1.0, 0.5]
+
+
+def test_patient_bootstrap_means_match_explicit_resampling():
+    rng = np.random.default_rng(5)
+    patients = np.repeat(np.arange(40), rng.integers(1, 4, 40))
+    values = rng.random(len(patients))
+    values[3] = np.nan  # left out
+    mask = rng.random(len(patients)) < 0.7
+    boot = PatientBootstrap(patients, n_boot=50, seed=1)
+    means = boot.means(values, mask)
+    assert means.shape == (50,)
+    keep = mask & np.isfinite(values)
+    for b in (0, 17, 49):
+        repeats = boot.sample_weights(b).astype(int)[keep]
+        expected = np.repeat(values[keep], repeats).mean() if repeats.sum() else np.nan
+        assert means[b] == pytest.approx(expected, nan_ok=True)
+    assert np.isnan(boot.means(np.full(len(patients), np.nan))).all()

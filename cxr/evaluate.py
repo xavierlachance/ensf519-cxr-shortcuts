@@ -2,21 +2,27 @@
 
     python -m cxr.evaluate --run outputs/runs/B_s0
     python -m cxr.evaluate --run outputs/runs/B_s0 --data /content/data      # data in another folder
+    python -m cxr.evaluate --run outputs/runs/B_s0 --mask border              # shortcut test T2a
 
 Writes <split>_preds.npz (probabilities, labels, patient ids, views) and <split>_metrics.json to the run folder.
+With --mask NAME the images are masked first (see cxr.masks) and the files are <split>_NAME_preds.npz and
+<split>_NAME_metrics.json, next to the normal ones; cxr.summarize then reports them as experiment "<exp>+NAME".
 """
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import torch
+from torch import nn
 
 from cxr.config import nih_processed_dir
-from cxr.data import load_processed, make_dataset, make_loader
+from cxr.data import ProcessedData, load_processed, make_dataset, make_loader
 from cxr.engine import predict
+from cxr.masks import MASKS, masked_share
 from cxr.metrics import evaluate_predictions
 from cxr.models import USES_IMAGES, build_model
 from cxr.utils import default_num_workers, get_device, load_json, save_json
@@ -47,15 +53,29 @@ def check_same_data(data, cfg: dict, run_name: str) -> None:
         )
 
 
-def evaluate_run(
+@dataclass
+class LoadedRun:
+    """A trained run ready to predict: the model (eval mode, on `device`), its config.json and its data."""
+
+    directory: Path
+    model: nn.Module
+    config: dict
+    data: ProcessedData
+    device: torch.device
+    checkpoint: dict  # file, epoch and validation mean AUROC of the loaded weights
+
+    @property
+    def name(self) -> str:
+        return self.directory.name
+
+
+def load_run(
     run_dir: str | Path,
     data_dir: str | Path | None = None,
-    split: str = "test",
-    checkpoint: str = "best",
-    n_boot: int = 1000,
     device: torch.device | None = None,
-    num_workers: int | None = None,
-) -> dict:
+    checkpoint: str = "best",
+) -> LoadedRun:
+    """Load a run's weights and the data it was trained on (checked with check_same_data)."""
     run_dir = Path(run_dir)
     cfg = load_json(run_dir / "config.json")
     model_name = cfg["model"]
@@ -64,11 +84,42 @@ def evaluate_run(
     )
     check_same_data(data, cfg, run_dir.name)
     device = device or get_device()
-
     model = build_model(model_name, pretrained=False)
     saved = torch.load(run_dir / f"{checkpoint}.pt", map_location="cpu", weights_only=False)
     model.load_state_dict(saved["model"])
-    model.to(device)
+    model.to(device).eval()
+    info = {"file": f"{checkpoint}.pt", "epoch": saved.get("epoch"), "val_mean_auroc": saved.get("val_mean_auroc")}
+    return LoadedRun(run_dir, model, cfg, data, device, info)
+
+
+def evaluate_run(
+    run_dir: str | Path,
+    data_dir: str | Path | None = None,
+    split: str = "test",
+    checkpoint: str = "best",
+    n_boot: int = 1000,
+    device: torch.device | None = None,
+    num_workers: int | None = None,
+    mask: str | None = None,
+) -> dict:
+    if mask is not None and mask not in MASKS:
+        raise ValueError(f"Unknown mask {mask!r}; choose from {sorted(MASKS)}")
+    run = load_run(run_dir, data_dir, device, checkpoint)
+    cfg, data, device = run.config, run.data, run.device
+    model_name = cfg["model"]
+
+    prefix, transform, mask_info = split, None, None
+    if mask is not None:
+        if not USES_IMAGES[model_name]:
+            raise ValueError(f"{run.name} ({model_name}) does not use images, so a mask changes nothing")
+        keep = MASKS[mask](data.image_size)
+        keep_tensor = torch.from_numpy(keep).to(device)
+
+        def transform(x: torch.Tensor) -> torch.Tensor:
+            return x * keep_tensor  # [B, 1, H, W] x [H, W]: masked pixels become black (0)
+
+        prefix = f"{split}_{mask}"
+        mask_info = {"name": mask, "masked_share": masked_share(keep), "image_size": data.image_size}
 
     rows = data.rows(split)
     workers = num_workers if num_workers is not None else default_num_workers()
@@ -76,7 +127,7 @@ def evaluate_run(
         make_dataset(data, rows, USES_IMAGES[model_name]), 2 * cfg["batch_size"], shuffle=False,
         num_workers=workers, pin_memory=device.type == "cuda",
     )
-    probs, out_rows = predict(model, loader, device, use_amp=device.type == "cuda")
+    probs, out_rows = predict(run.model, loader, device, use_amp=device.type == "cuda", transform=transform)
     if not np.array_equal(out_rows, rows):
         raise RuntimeError("Predictions are not in metadata row order")
 
@@ -84,7 +135,7 @@ def evaluate_run(
     patient_ids = data.patient_ids[rows]
     views = data.views[rows]
     np.savez_compressed(
-        run_dir / f"{split}_preds.npz",
+        run.directory / f"{prefix}_preds.npz",
         probs=probs.astype(np.float32),
         rows=rows,
         labels=labels,
@@ -93,10 +144,12 @@ def evaluate_run(
         image_id=data.metadata["image_id"].to_numpy()[rows].astype("U16"),
     )
     metrics = evaluate_predictions(labels, probs, patient_ids, views, n_boot=n_boot)
-    metrics["run"] = run_dir.name
+    metrics["run"] = run.name
     metrics["model"] = model_name
-    metrics["checkpoint"] = {"file": f"{checkpoint}.pt", "epoch": saved.get("epoch"), "val_mean_auroc": saved.get("val_mean_auroc")}
-    save_json(metrics, run_dir / f"{split}_metrics.json")
+    metrics["checkpoint"] = run.checkpoint
+    if mask_info is not None:
+        metrics["mask"] = mask_info
+    save_json(metrics, run.directory / f"{prefix}_metrics.json")
     return metrics
 
 
@@ -115,14 +168,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--split", default="test", choices=["test", "val"])
     parser.add_argument("--checkpoint", default="best", choices=["best", "last"])
     parser.add_argument("--n-boot", type=int, default=1000, help="bootstrap resamples (0 to skip CIs)")
+    parser.add_argument("--mask", choices=sorted(MASKS), help="mask the images first (shortcut test T2a)")
     parser.add_argument("--num-workers", type=int)
     parser.add_argument("--device", default=None)
     args = parser.parse_args(argv)
 
     metrics = evaluate_run(
-        args.run, args.data, args.split, args.checkpoint, args.n_boot, get_device(args.device), args.num_workers
+        args.run, args.data, args.split, args.checkpoint, args.n_boot, get_device(args.device), args.num_workers,
+        mask=args.mask,
     )
-    print_metrics(metrics, args.split)
+    print_metrics(metrics, args.split if args.mask is None else f"{args.split}+{args.mask}")
 
 
 if __name__ == "__main__":

@@ -7,6 +7,12 @@
 - baseline: MLP on age, sex and view only (no image)
 
 `image` is a float tensor [B, 1, H, W] in [0, 1]; `meta` is [B, 3] = (age/100, sex M=1, view AP=1).
+
+The image models also expose their two halves, which the shortcut tests (cxr.shortcuts) need:
+- feature_maps(image): the last convolutional maps after ReLU (A: 256 x H/32 x W/32, B/C: 1024 x H/32 x W/32)
+- classify(maps, meta): pooling and the last layer(s), so forward(image, meta) = classify(feature_maps(image), meta)
+- image_features(image): the pooled maps alone (no patient information), for probes on frozen features
+Splitting forward this way adds no layer, so the saved weights (state dict) are unchanged.
 """
 
 from __future__ import annotations
@@ -57,10 +63,19 @@ class SmallCNN(nn.Module):
         self.dropout = nn.Dropout(dropout)
         self.head = nn.Linear(c_in, num_labels)
 
+    def feature_maps(self, image: torch.Tensor) -> torch.Tensor:
+        """Output of the last residual block (ends with a ReLU): [B, 256, H/32, W/32]."""
+        return self.features((image - 0.5) / 0.25)
+
+    def classify(self, maps: torch.Tensor, meta: torch.Tensor | None = None) -> torch.Tensor:
+        return self.head(self.dropout(F.adaptive_avg_pool2d(maps, 1).flatten(1)))
+
+    def image_features(self, image: torch.Tensor) -> torch.Tensor:
+        """Pooled image features [B, 256], the input of the last layer."""
+        return F.adaptive_avg_pool2d(self.feature_maps(image), 1).flatten(1)
+
     def forward(self, image: torch.Tensor, meta: torch.Tensor | None = None) -> torch.Tensor:
-        x = (image - 0.5) / 0.25
-        x = F.adaptive_avg_pool2d(self.features(x), 1).flatten(1)
-        return self.head(self.dropout(x))
+        return self.classify(self.feature_maps(image), meta)
 
 
 class DenseNetClassifier(nn.Module):
@@ -102,15 +117,26 @@ class DenseNetClassifier(nn.Module):
         self.channels_last = True
         return self.to(memory_format=torch.channels_last)
 
-    def forward(self, image: torch.Tensor, meta: torch.Tensor | None = None) -> torch.Tensor:
+    def feature_maps(self, image: torch.Tensor) -> torch.Tensor:
+        """DenseNet features after the final ReLU: [B, 1024, H/32, W/32]."""
         x = (image.expand(-1, 3, -1, -1) - self.mean) / self.std  # grey -> 3 channels, ImageNet normalisation
         if self.channels_last:
             x = x.contiguous(memory_format=torch.channels_last)
-        x = F.relu(self.features(x), inplace=True)
-        x = F.adaptive_avg_pool2d(x, 1).flatten(1)
+        # Not in place: the maps must stay a separate tensor that Grad-CAM can take gradients with respect to.
+        return F.relu(self.features(x))
+
+    def classify(self, maps: torch.Tensor, meta: torch.Tensor | None = None) -> torch.Tensor:
+        x = F.adaptive_avg_pool2d(maps, 1).flatten(1)
         if self.meta_mlp is not None:
             x = torch.cat([x, self.meta_mlp(meta[:, self.meta_columns])], dim=1)
         return self.head(x)
+
+    def image_features(self, image: torch.Tensor) -> torch.Tensor:
+        """Pooled image features [B, 1024], without the patient-information embedding of C."""
+        return F.adaptive_avg_pool2d(self.feature_maps(image), 1).flatten(1)
+
+    def forward(self, image: torch.Tensor, meta: torch.Tensor | None = None) -> torch.Tensor:
+        return self.classify(self.feature_maps(image), meta)
 
 
 class MetaMLP(nn.Module):

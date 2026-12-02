@@ -81,13 +81,24 @@ def prepare_images(images: torch.Tensor, device: torch.device, augment: str = "n
 
 
 @torch.no_grad()
-def predict(model: nn.Module, loader, device: torch.device, use_amp: bool = False) -> tuple[np.ndarray, np.ndarray]:
-    """Sigmoid probabilities [N, 14] and the metadata rows they belong to."""
+def predict(
+    model: nn.Module,
+    loader,
+    device: torch.device,
+    use_amp: bool = False,
+    transform: Callable[[torch.Tensor], torch.Tensor] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sigmoid probabilities [N, 14] and the metadata rows they belong to.
+
+    transform, if given, edits each float image batch [B, 1, H, W] in [0, 1] before the model sees it
+    (for example the border mask of shortcut test T2a)."""
     model.eval()
     probs, rows = [], []
     for images, _labels, meta, batch_rows in loader:
         meta = meta.to(device, non_blocking=True)
         x = prepare_images(images, device) if model.uses_images else None
+        if transform is not None and x is not None:
+            x = transform(x)
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
             logits = model(x, meta)
         probs.append(torch.sigmoid(logits.float()).cpu().numpy())
