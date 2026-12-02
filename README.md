@@ -117,7 +117,7 @@ Every analysis after that runs from the saved predictions on any CPU.
 
 ## TALC
 
-TALC has RTX A4000 GPUs (16 GB) shared by the whole course, so queue jobs early. A 4-hour time limit is set per job; resubmitting the same job resumes it.
+TALC has RTX A4000 GPUs (16 GB) shared by the whole course, so queue jobs early. A 4-hour time limit is set per job; resubmitting the same job resumes it. TALC's GPU queue allows each user only **1 GPU and 2 CPUs at a time**. Your jobs therefore run one after another, and asking for more CPUs leaves a job pending forever (`QOSMaxCpuPerUserLimit`). To run more at once, teammates submit from their own accounts.
 
 ```bash
 ssh <it_account>@talc.ucalgary.ca

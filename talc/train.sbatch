@@ -2,10 +2,13 @@
 #SBATCH --job-name=cxr
 #SBATCH --partition=gpu
 #SBATCH --gpus-per-node=1
-#SBATCH --cpus-per-task=4
+#SBATCH --cpus-per-task=2
 #SBATCH --mem=16G
 #SBATCH --time=04:00:00
 #SBATCH --output=outputs/slurm/%x-%j.out
+#
+# TALC's GPU queue allows each user at most 2 CPUs and 1 GPU at a time (QOS "gpulimit"), so a user's
+# jobs run one after another; more CPUs would leave the job pending forever (QOSMaxCpuPerUserLimit).
 #
 # Train one model, then evaluate it on the full test set. Submit from the repo folder:
 #     sbatch --job-name=B_s0 talc/train.sbatch B 0
