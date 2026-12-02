@@ -4,6 +4,8 @@
 
 Each finding is drawn as a bright blob at its own position. AP images are "sicker" (higher finding rates)
 and carry a bright marker in the top-left corner, a deliberate shortcut like the real AP/PA one.
+Like NIH's BBox_List_2017.csv, bbox.csv holds radiologist-style boxes on test images: one box around the
+blob of every boxed finding present (the 8 findings NIH boxed), in 1024-pixel coordinates.
 """
 
 from __future__ import annotations
@@ -15,7 +17,17 @@ import numpy as np
 import pandas as pd
 
 from cxr.config import LABELS, NUM_LABELS, PROJECT_ROOT
-from cxr.metadata import BBOX_COLUMNS, METADATA_COLUMNS
+from cxr.metadata import BBOX_COLUMNS, BBOX_SOURCE_SIZE, METADATA_COLUMNS
+
+BLOB_SIGMA = 0.06  # blob width as a fraction of the image side
+BOXED_LABELS = LABELS[:8]  # NIH has boxes for Atelectasis, Cardiomegaly, Effusion, Infiltration, Mass, Nodule,
+# Pneumonia and Pneumothorax, the first 8 findings in our order
+
+
+def blob_centres() -> list[tuple[float, float]]:
+    """(row, column) of each finding's blob as a fraction of the image side: a 4 x 4 grid from 0.2 to 0.8."""
+    grid = np.linspace(0.2, 0.8, 4)
+    return [(cy, cx) for cy in grid for cx in grid][:NUM_LABELS]
 
 
 def make_synthetic(
@@ -57,9 +69,8 @@ def make_synthetic(
     metadata["split"] = metadata["patient_id"].map(split_of)
 
     yy, xx = np.mgrid[0:image_size, 0:image_size] / image_size
-    grid = np.linspace(0.2, 0.8, 4)
-    centres = [(cy, cx) for cy in grid for cx in grid][:NUM_LABELS]
-    blobs = np.stack([np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / (2 * 0.06**2)) for cy, cx in centres])
+    centres = blob_centres()
+    blobs = np.stack([np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / (2 * BLOB_SIGMA**2)) for cy, cx in centres])
     images = np.lib.format.open_memmap(
         out_dir / f"images_{image_size}.npy", mode="w+", dtype=np.uint8, shape=(len(metadata), image_size, image_size)
     )
@@ -73,8 +84,39 @@ def make_synthetic(
     del images
 
     metadata[METADATA_COLUMNS].to_csv(out_dir / "metadata.csv", index=False)
-    pd.DataFrame(columns=BBOX_COLUMNS).to_csv(out_dir / "bbox.csv", index=False)
+    synthetic_boxes(metadata, labels, image_size, seed).to_csv(out_dir / "bbox.csv", index=False)
     return out_dir
+
+
+def synthetic_boxes(metadata: pd.DataFrame, labels: np.ndarray, image_size: int, seed: int = 0) -> pd.DataFrame:
+    """Boxes around the blobs of the boxed findings present on test images, in NIH's 1024-pixel coordinates.
+
+    A box spans about 2 blob widths on each side of the centre (it holds almost all of the blob), with some
+    random jitter in size and position as between radiologists. The jitter has its own random stream, so the
+    images, labels and splits are the same as without boxes."""
+    rng = np.random.default_rng([seed, 1])
+    centres = blob_centres()
+    records = []
+    for row in np.flatnonzero(metadata["split"].to_numpy() == "test"):
+        for j, label in enumerate(BOXED_LABELS):
+            if not labels[row, j]:
+                continue
+            # Pixel i shows the point i / image_size, so a pixel's centre is half a pixel further on.
+            cy, cx = (c + 0.5 / image_size for c in centres[j])
+            half_w, half_h = 2 * BLOB_SIGMA * rng.uniform(0.9, 1.2, size=2)
+            dx, dy = rng.uniform(-0.15, 0.15, size=2) * (half_w, half_h)
+            records.append(
+                {
+                    "row": int(row),
+                    "image_id": metadata.at[row, "image_id"],
+                    "label": label,
+                    "x": (cx + dx - half_w) * BBOX_SOURCE_SIZE,
+                    "y": (cy + dy - half_h) * BBOX_SOURCE_SIZE,
+                    "w": 2 * half_w * BBOX_SOURCE_SIZE,
+                    "h": 2 * half_h * BBOX_SOURCE_SIZE,
+                }
+            )
+    return pd.DataFrame(records, columns=BBOX_COLUMNS)
 
 
 def main(argv: list[str] | None = None) -> None:

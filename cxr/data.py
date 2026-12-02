@@ -71,6 +71,24 @@ class ProcessedData:
     def views(self) -> np.ndarray:
         return self.metadata["view"].to_numpy().astype(str)
 
+    @property
+    def image_size(self) -> int | None:
+        """Side of the stored square images in pixels (None without an image array)."""
+        if self.images_path is None:
+            return None
+        return int(np.load(self.images_path, mmap_mode="r").shape[-1])
+
+    def load_images(self, rows: np.ndarray) -> np.ndarray:
+        """uint8 images [len(rows), H, W] read from the memory-mapped array (rows in the given order)."""
+        if self.images_path is None:
+            raise FileNotFoundError(f"No image array in {self.directory}")
+        images = np.load(self.images_path, mmap_mode="r")
+        rows = np.asarray(rows, dtype=np.int64)
+        order = np.argsort(rows, kind="stable")  # read the file front to back, then restore the order
+        out = np.empty((len(rows), *images.shape[1:]), dtype=np.uint8)
+        out[order] = images[rows[order]]
+        return out
+
 
 def load_processed(
     directory: str | Path | None = None,
