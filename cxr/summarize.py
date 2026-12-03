@@ -16,8 +16,8 @@ positive and negative images in that subset (n_labels); resamples in which one o
 image are left out (boot_dropped).
 
 The view-gap table (view_gap.csv) gives, per model experiment, AP - PA mean AUROC and all - mean(AP, PA) (how
-much the pooled score gains from ranking AP against PA images), and for each planned comparison the difference of
-each gap (for example gap(B_T1) - gap(B), shortcut test T1). All strata and experiments share the same patient
+much the pooled score gains from ranking AP against PA images), each stratum averaged over the n_labels findings
+defined in all three strata, and for each planned comparison the difference of each gap (for example gap(B_T1) - gap(B), shortcut test T1). All strata and experiments share the same patient
 resamples, so these differences are paired too.
 
 Writes outputs/results/{summary,edited_images,per_label,comparisons,view_gap,view_only}.csv, a markdown report
@@ -240,12 +240,16 @@ def summarize(
                 point[key] = per_label_auroc(labels, run["probs"], masks[stratum])
                 samples[key] = boot.per_label(labels, run["probs"], masks[stratum])
 
-    def seed_average(model: str, seeds: list[int], stratum: str) -> tuple[float, np.ndarray, np.ndarray]:
-        """Mean AUROC over seeds (point estimate), its bootstrap resamples and the per-seed means."""
-        seed_means = bootstrap_means(np.stack([point[model, s, stratum] for s in seeds]), used[stratum])
+    def seed_average(
+        model: str, seeds: list[int], stratum: str, findings: np.ndarray | None = None
+    ) -> tuple[float, np.ndarray, np.ndarray]:
+        """Mean AUROC over seeds (point estimate), its bootstrap resamples and the per-seed means, over the
+        findings defined in the stratum (or the given findings mask)."""
+        findings = used[stratum] if findings is None else findings
+        seed_means = bootstrap_means(np.stack([point[model, s, stratum] for s in seeds]), findings)
         # Undefined labels give NaN in the same resamples for every seed, so averaging seeds keeps them NaN.
         resampled = np.mean([samples[model, s, stratum] for s in seeds], axis=0)
-        return float(np.mean(seed_means)), bootstrap_means(resampled, used[stratum]), seed_means
+        return float(np.mean(seed_means)), bootstrap_means(resampled, findings), seed_means
 
     # Experiments on edited images ("B+border") are not models: they go into their own table (edited_images.csv)
     # and the comparisons, not into the model summary, per-finding table and figure.
@@ -313,7 +317,17 @@ def summarize(
 
     model_experiments = [m for m in models if base_experiment(m) == m]
     model_pairs = [(a, b) for a, b in COMPARISONS if a in model_experiments and b in model_experiments]
-    view_gap = view_gap_table(point_means, boot_means, model_experiments, model_pairs)
+    # The gaps subtract stratum means, so all three average the same findings: those defined in every stratum.
+    # (When every stratum has all its findings defined, these equal the summary means.)
+    common = used["all"] & used["AP"] & used["PA"]
+    gap_point, gap_boot = {}, {}
+    for model in model_experiments:
+        for stratum in STRATA:
+            gap_point[model, stratum], gap_boot[model, stratum], _ = seed_average(
+                model, seeds_of[model], stratum, common
+            )
+    view_gap = view_gap_table(gap_point, gap_boot, model_experiments, model_pairs)
+    view_gap.insert(3, "n_labels", int(common.sum()))
 
     view_only = view_only_auroc(labels, views)
     either_way = np.maximum(view_only, 1 - view_only)  # AP may signal a finding, or PA may (e.g. Hernia)

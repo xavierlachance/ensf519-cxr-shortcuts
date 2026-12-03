@@ -98,7 +98,8 @@ def balance_view_rows(
 
 
 def view_finding_rates(rows: np.ndarray, views: np.ndarray, labels: np.ndarray) -> dict:
-    """Image counts and finding rates by view (AP, PA) on these rows: "any finding" and each of the 14 findings."""
+    """Image counts and finding rates by view (AP, PA) on these rows: "any finding" and each of the 14 findings.
+    Rates of a view without images are None (null in JSON, which has no NaN)."""
     rows = np.asarray(rows, dtype=np.int64)
     v, y = np.asarray(views)[rows], np.asarray(labels)[rows] > 0
     out: dict = {"n_images": int(len(rows))}
@@ -107,8 +108,8 @@ def view_finding_rates(rows: np.ndarray, views: np.ndarray, labels: np.ndarray) 
         n = int(mask.sum())
         out[view] = {
             "n_images": n,
-            "any_finding_rate": float(y[mask].any(axis=1).mean()) if n else float("nan"),
-            "finding_rates": {label: float(y[mask, j].mean()) if n else float("nan") for j, label in enumerate(LABELS)},
+            "any_finding_rate": float(y[mask].any(axis=1).mean()) if n else None,
+            "finding_rates": {label: float(y[mask, j].mean()) if n else None for j, label in enumerate(LABELS)},
         }
     return out
 

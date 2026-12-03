@@ -203,8 +203,9 @@ def fit(
         log(f"balance_view={cfg.balance_view}: kept {after['n_images']:,} of {before['n_images']:,} training images "
             f"({balance['n_dropped']:,} dropped)")
         for name, rates in (("before", before), ("after", after)):
-            log(f"  {name}: AP {rates['AP']['n_images']:,} images, any finding {rates['AP']['any_finding_rate']:.2%}; "
-                f"PA {rates['PA']['n_images']:,} images, any finding {rates['PA']['any_finding_rate']:.2%}")
+            ap, pa = (rates[v]["any_finding_rate"] for v in ("AP", "PA"))
+            log(f"  {name}: AP {rates['AP']['n_images']:,} images, any finding {'-' if ap is None else f'{ap:.2%}'}; "
+                f"PA {rates['PA']['n_images']:,} images, any finding {'-' if pa is None else f'{pa:.2%}'}")
     val_rows = data.rows("val", cfg.val_subset)
     workers = cfg.num_workers if cfg.num_workers is not None else default_num_workers()
     pin = device.type == "cuda"

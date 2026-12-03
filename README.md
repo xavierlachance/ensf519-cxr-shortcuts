@@ -56,7 +56,7 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then from
 
 ```bash
 uv sync --extra cpu      # or --extra cuda on a machine with an NVIDIA GPU (PyTorch for CUDA 12.6)
-uv run pytest            # 73 tests
+uv run pytest            # 74 tests
 ```
 
 Run commands with `uv run python -m cxr.<command>`, or activate `.venv` first. On TALC, see [TALC](#talc) below.

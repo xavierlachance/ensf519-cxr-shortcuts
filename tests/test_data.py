@@ -155,6 +155,10 @@ def test_balanced_training_set_equalises_any_finding_rates(synthetic_dir):
     assert np.array_equal(kept, balance_view_rows(train, views, labels, "balanced"))  # deterministic
     assert np.array_equal(kept, data.train_rows(balance_view="balanced"))
 
+    no_ap = view_finding_rates(train[views[train] == "PA"], views, labels)  # a view without images: null rates
+    assert no_ap["AP"]["n_images"] == 0 and no_ap["AP"]["any_finding_rate"] is None
+    assert set(no_ap["AP"]["finding_rates"].values()) == {None}
+
 
 def test_random_control_drops_as_many_sick_images_from_both_views(synthetic_dir):
     data = load_processed(synthetic_dir)

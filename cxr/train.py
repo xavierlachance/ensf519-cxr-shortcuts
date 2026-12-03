@@ -7,7 +7,7 @@
     python -m cxr.train --model B --seed 0 --run-name B_T1_s0 --balance-view balanced   # shortcut test T1
     python -m cxr.train --model B --seed 0 --run-name B_T5_s0 --augment strong          # shortcut test T5
 
-Runs are saved in outputs/runs/<model>_s<seed>[_sub<N>]/ (or $CXR_RUNS_DIR). --evaluate runs cxr.evaluate
+Runs are saved in outputs/runs/<model>[_<balance>][_<augment>]_s<seed>[_sub<N>]/ (or $CXR_RUNS_DIR). --evaluate runs cxr.evaluate
 on the full test set when training ends. Give runs that change a setting their own --run-name (B_T1_s0, not
 B_s0), so cxr.summarize groups them as their own experiment.
 """
@@ -28,7 +28,12 @@ from cxr.utils import get_device
 
 
 def default_run_name(cfg: TrainConfig) -> str:
-    name = f"{cfg.model}_s{cfg.seed}"
+    """<model>[_<balance>][_<augment>]_s<seed>[_sub<N>]: settings that differ from the model's defaults (T1
+    balancing, another augmentation) go into the name, so such runs never pass as seeds of the plain model."""
+    tags = [cfg.balance_view] if cfg.balance_view != "none" else []
+    if cfg.augment != TrainConfig.for_model(cfg.model).augment:
+        tags.append(cfg.augment)
+    name = "_".join([cfg.model, *tags, f"s{cfg.seed}"])
     if cfg.train_subset:
         name += f"_sub{cfg.train_subset}"
     return name
@@ -40,7 +45,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--data", type=Path, default=None, help="processed data folder (default: data/nih/processed)")
     parser.add_argument("--runs-dir", type=Path, default=None, help="where runs are saved (default: outputs/runs)")
-    parser.add_argument("--run-name", default=None, help="default: <model>_s<seed>[_sub<N>]")
+    parser.add_argument("--run-name", default=None, help="default: <model>[_<balance>][_<augment>]_s<seed>[_sub<N>]")
     parser.add_argument("--resume", action="store_true", help="continue from last.pt in the run folder")
     parser.add_argument("--evaluate", action="store_true", help="evaluate on the test set after training")
     parser.add_argument("--epochs", type=int)

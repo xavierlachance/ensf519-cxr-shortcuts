@@ -27,6 +27,17 @@ def test_experiment_name():
     assert experiment_name("B_debug") == "B_debug"
     assert experiment_name("baseline_s1") == "baseline"
 
+
+def test_default_run_name_marks_non_default_settings():
+    def name(model, **settings):
+        return train_cli.default_run_name(TrainConfig.for_model(model, **settings))
+
+    assert name("B", seed=1) == "B_s1"
+    assert name("baseline") == "baseline_s0"  # augment "none" is the baseline's default
+    assert name("B", balance_view="balanced") == "B_balanced_s0"
+    assert name("B", augment="strong", train_subset=20000) == "B_strong_s0_sub20000"
+    assert experiment_name(name("B", balance_view="random", augment="strong", seed=2)) == "B_random_strong"
+
 CPU = torch.device("cpu")
 
 
