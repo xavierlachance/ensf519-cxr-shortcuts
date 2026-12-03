@@ -51,7 +51,7 @@ from cxr.utils import load_json
 
 COMPARISONS = [
     ("B", "A"), ("B", "baseline"), ("C", "B"), ("C", "C_noview"), ("C_noview", "B"),
-    # Retraining shortcut tests on B: T1 (view-balanced training set), its size control T1rand, and T5.
+    # Retraining shortcut tests on B: T1 (view-balanced training set), its control T1rand, and T5.
     ("B_T1", "B"), ("B_T1", "B_T1rand"), ("B_T1rand", "B"), ("B_T5", "B"),
 ]
 SEED_TOKEN = re.compile(r"_s\d+(?=_|$)")
@@ -372,8 +372,8 @@ def _write_markdown(tables: dict[str, pd.DataFrame], runs: dict, path: Path, spl
         "the mean of the two views; above 0 means part of the pooled score comes from ranking AP images (sicker on "
         "average) above PA images, which the view alone can do. A `difference` row is the gap of the first experiment "
         "minus the second's, paired on the same patient resamples: for `B_T1 - B`, a CI below 0 on `all - mean(AP, "
-        "PA)` means balancing the views in training removed some of that gain; compare with `B_T1 - B_T1rand` (same "
-        "number of training images, views not balanced) to rule out the smaller training set.",
+        "PA)` means balancing the views in training removed some of that gain; compare with `B_T1 - B_T1rand` (as "
+        "many images and images with a finding, views not balanced) to rule out the smaller, less sick training set.",
         markdown_table(tables["view_gap"]) if len(tables["view_gap"]) else "_No model evaluated._",
         "## Per-finding AUROC (all test images, mean over seeds)",
         markdown_table(wide),

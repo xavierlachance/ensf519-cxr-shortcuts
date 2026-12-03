@@ -156,7 +156,7 @@ def test_balanced_training_set_equalises_any_finding_rates(synthetic_dir):
     assert np.array_equal(kept, data.train_rows(balance_view="balanced"))
 
 
-def test_random_control_drops_as_many_images_from_all_training_images(synthetic_dir):
+def test_random_control_drops_as_many_sick_images_from_both_views(synthetic_dir):
     data = load_processed(synthetic_dir)
     train = data.rows("train")
     views, labels = data.views, data.labels
@@ -165,7 +165,11 @@ def test_random_control_drops_as_many_images_from_all_training_images(synthetic_
     dropped = np.setdiff1d(train, control)
     assert len(control) == len(balanced) < len(train)  # same size as the T1 training set
     assert np.all(np.isin(dropped, train))
-    assert (views[dropped] == "PA").any() and (~sick(labels[dropped])).any()  # drawn from all images, not sick AP
+    assert np.all(sick(labels[dropped]))  # only images with a finding...
+    assert (views[dropped] == "AP").any() and (views[dropped] == "PA").any()  # ...drawn from both views
+    assert sick(labels[control]).sum() == sick(labels[balanced]).sum()  # as many sick images left as in T1
+    rate = {v: sick(labels[control[views[control] == v]]).mean() for v in ("AP", "PA")}
+    assert rate["AP"] > rate["PA"]  # the view hint stays
     assert np.array_equal(control, balance_view_rows(train, views, labels, "random"))  # deterministic
     assert np.array_equal(control, data.train_rows(balance_view="random"))
     for split in ("val", "test"):  # only training rows can be dropped

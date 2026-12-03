@@ -53,7 +53,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--balance-view", choices=BALANCE_VIEW_MODES,
         help="shortcut test T1: balanced drops sick AP training images until AP and PA have the same rate of any "
-        "finding; random drops as many images at random (size control). Default: none",
+        "finding; random drops as many images with a finding from both views (control: same size and number of "
+        "sick images, view hint kept). Default: none",
     )
     parser.add_argument("--val-subset", type=int)
     parser.add_argument("--max-steps-per-epoch", type=int, help="for quick smoke tests")

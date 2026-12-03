@@ -65,7 +65,7 @@ class TrainConfig:
     max_steps_per_epoch: int | None = None  # for smoke tests
     num_workers: int | None = None
     image_size: int | None = None
-    balance_view: str = "none"  # shortcut test T1: none, balanced (AP and PA equally sick) or random (size control)
+    balance_view: str = "none"  # shortcut test T1: none, balanced (AP and PA equally sick) or random (its control)
 
     @classmethod
     def for_model(cls, model: str, **overrides) -> TrainConfig:

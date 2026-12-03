@@ -15,10 +15,11 @@ The Indiana second-hospital test (RQ3) is a nice-to-have and is out of scope for
 |---|---|
 | Done | Data download and preprocessing, the 5 models, training with checkpoints and resume, evaluation (AUROC overall and inside AP and PA images, patient-level bootstrap CIs), results tables, TALC and Colab scripts, tests |
 | First result | Metadata-only baseline: test mean AUROC **0.603** [95% CI 0.592–0.614] over 3 seeds; Baltruschat et al. report 0.61 |
-| Data | Images downloaded and preprocessed on Xavier's PC (`data/nih/processed/`, 5.6 GB); not yet on TALC |
-| Next | Copy the preprocessed data to TALC, run a TALC pilot, then the must-have runs (A, B, C, C without view × 3 seeds) |
-| Shortcut tests | Code for the tests that need no retraining (T2a, T3, T4, Grad-CAM vs boxes) is ready; T3a on the real images: the view is readable from 32×32 thumbnails with AUROC **0.967** [0.963–0.970]. The model-based tests run on TALC once A and B are trained (see [Shortcut tests](#shortcut-tests)) |
-| Retraining tests | Code for T1 (view-balanced training set, with a size control) and T5 (strong augmentation) on B is ready: `bash talc/submit_retrain.sh`, about 8 h on TALC (see [Tests that retrain B](#tests-that-retrain-b-t1-its-size-control-and-t5)) |
+| Data | Downloaded and preprocessed (`data/nih/processed/`, 5.6 GB), and on TALC |
+| Must-have runs | Done on TALC: A, B, C, C without view × 3 seeds (12 runs). Results are in the executed [`01_results.ipynb`](01_results.ipynb) |
+| Shortcut tests | Done on A and B (3 seeds each): T2a, T3, T4 and Grad-CAM vs boxes, in the executed [`02_shortcut_tests.ipynb`](02_shortcut_tests.ipynb). T3a on the real images: the view is readable from 32×32 thumbnails with AUROC **0.967** [0.963–0.970] (see [Shortcut tests](#shortcut-tests)) |
+| Next | The retraining tests below |
+| Retraining tests | Code for T1 (view-balanced training set, with a matched control) and T5 (strong augmentation) on B is ready: `bash talc/submit_retrain.sh`, about 8 h on TALC (see [Tests that retrain B](#tests-that-retrain-b-t1-its-control-and-t5)) |
 | If time | T2b (lungs hidden) |
 
 ## Repository layout
@@ -123,7 +124,7 @@ Every analysis after that runs from the saved predictions on any CPU.
 
 ## Shortcut tests
 
-The tests of the proposal's Table 3 that need no retraining, run on trained models A and B (3 seeds each). Each test changes one thing, so its result is evidence about one possible shortcut; we claim a shortcut only if two independent tests agree. T1 and T5 retrain B (see [below](#tests-that-retrain-b-t1-its-size-control-and-t5)); T2b needs a segmentation model and is left for if time.
+The tests of the proposal's Table 3 that need no retraining, run on trained models A and B (3 seeds each). Each test changes one thing, so its result is evidence about one possible shortcut; we claim a shortcut only if two independent tests agree. T1 and T5 retrain B (see [below](#tests-that-retrain-b-t1-its-control-and-t5)); T2b needs a segmentation model and is left for if time.
 
 ```bash
 bash talc/submit_shortcuts.sh          # on TALC: one GPU job per run (A_s0 ... B_s2; RUNS="B_s0" to choose)
@@ -144,7 +145,7 @@ python -m cxr.shortcuts report         # outputs/results/shortcuts.md + shortcut
 
 The synthetic dataset has the same parts (an AP corner marker as a planted shortcut, boxes around the finding blobs), and the tests check each measure against that known answer: a model trained where the marker gives the labels away loses AUROC when the border is masked, masking a box costs far more than a random patch, Grad-CAM peaks fall inside boxes more often than chance, and the pixel probe reads the view.
 
-### Tests that retrain B: T1, its size control and T5
+### Tests that retrain B: T1, its control and T5
 
 Each test is B trained again with one change, 3 seeds, under its own experiment name. Validation and test sets do not change.
 
@@ -157,12 +158,12 @@ python -m cxr.summarize         # B_T1 - B, B_T1 - B_T1rand, B_T1rand - B, B_T5 
 python -m cxr.shortcuts report  # T2a, T3b, T4 and Grad-CAM for B_T1 and B_T5 next to B
 ```
 
-TALC runs one of your jobs at a time, so the 15 jobs take about 8 hours. A shortcut job waits until its training job has ended successfully (`afterok`). If a training job fails, its shortcut job stays pending with the reason `DependencyNeverSatisfied`. In that case, `scancel` the shortcut job, submit the training job again (it resumes), then run `RUNS="B_T1_s0" bash talc/submit_shortcuts.sh`.
+TALC runs one of your jobs at a time, so the 15 jobs take about 8 hours. A shortcut job waits until its training job has ended successfully (`afterok`); if the training job fails, SLURM cancels the shortcut job. Then submit the training job again (it resumes), followed by `RUNS="B_T1_s0" bash talc/submit_shortcuts.sh`.
 
 | Test | What changes | How to read it | Limit |
 |---|---|---|---|
 | T1 view-balanced training (`B_T1`, `--balance-view balanced`) | Randomly chosen AP training images with at least one finding are dropped until AP and PA have the same rate of "any finding". The AP rate goes from 47.1% to 38.6%, the PA rate. 74,076 of the 77,859 training images are kept (23,437 AP, 50,639 PA). A fixed seed gives all 3 seeds the same reduced set. `train_summary.json` records the counts and the rate of every finding by view, before and after. | If B used "AP means sick", T1 loses AUROC mostly on AP images, and the pooled score gains less from ranking AP against PA images. In `view_gap.csv`, look for `B_T1 - B` below 0 on `all - mean(AP, PA)`, with a CI excluding 0. In `comparisons.csv`, `B_T1 - B` should fall most in the AP stratum. It counts only if `B_T1 - B_T1rand` agrees. | Less data. Single findings can still differ by view (Edema: 3.2% of AP vs 0.35% of PA images after balancing). |
-| T1rand size control (`B_T1rand`, `--balance-view random`) | The same number of training images (3,783) is dropped uniformly at random from all training images. The view hint stays: the AP rate is still 47.1%. | If `B_T1rand - B` is about 0, losing 5% of the images changes little by itself, so a `B_T1 - B` difference comes from the balancing. `B_T1 - B_T1rand` compares the two directly at the same training-set size. | |
+| T1rand control (`B_T1rand`, `--balance-view random`) | The same number of training images with at least one finding (3,783) is dropped, drawn uniformly from both views (1,465 AP, 2,318 PA). T1 and T1rand then match on the total (74,076 images), the images with a finding (28,553) and the overall rate (38.55%). Only the view the dropped images come from differs, so the view hint stays: AP 44.1% vs PA 35.6%, a gap of 8.5 points as in B. | If `B_T1rand - B` is about 0, losing these images changes little by itself, so a `B_T1 - B` difference comes from the balancing. `B_T1 - B_T1rand` compares the two directly: same size, same positives, only the view link differs. | |
 | T5 strong augmentation (`B_T5`, `--augment strong`) | Training augmentation with larger zoom (scale 0.75–1.25, vs 0.9–1.1) and contrast changes (±40%, vs ±10%), plus rotation ±10°, shift ±10% and brightness ±0.15. The aim is to remove the AP "look": framing and exposure. | If T5 removes the reliance on the view, its scores hold while the signs of view use fall. Mean AUROC: `B_T5 - B` in `comparisons.csv` has a CI including 0. View gaps: `B_T5 - B` is below 0. In `shortcuts.md`, B_T5 has a smaller T2a border-masking drop and a lower T3b view-probe AUROC than B. | Cannot remove every cue. Strong augmentation can lower AUROC by itself. |
 
 ## TALC

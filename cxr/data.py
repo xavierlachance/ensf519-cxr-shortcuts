@@ -79,19 +79,20 @@ def balance_view_rows(
 
     none: all rows. balanced: drop randomly chosen AP images with at least one finding until AP and PA have the
     same rate of "any finding" (see n_to_balance), so the view no longer predicts "sick". random: drop the same
-    number of images, chosen uniformly from all rows (the size control: same data loss, view hint intact).
-    The fixed seed (not the run seed) gives every seed of an experiment the same reduced training set."""
+    number of images with at least one finding, chosen uniformly from both views (the control: the same number of
+    images, of images with a finding and the same overall rate as balanced, but the view hint intact; only which
+    view the dropped sick images come from differs). The fixed seed (not the run seed) gives every seed of an
+    experiment the same reduced training set."""
     rows = np.asarray(rows, dtype=np.int64)
     if mode not in BALANCE_VIEW_MODES:
         raise ValueError(f"Unknown balance_view {mode!r}; choose from {BALANCE_VIEW_MODES}")
     if mode == "none":
         return rows
     n_drop = n_to_balance(rows, views, labels)
+    sick = np.asarray(labels)[rows].sum(axis=1) > 0
     if mode == "balanced":
-        sick_ap = (np.asarray(views)[rows] == "AP") & (np.asarray(labels)[rows].sum(axis=1) > 0)
-        candidates = rows[sick_ap]
-    else:
-        candidates = rows
+        sick &= np.asarray(views)[rows] == "AP"
+    candidates = rows[sick]
     dropped = np.random.default_rng(seed).choice(candidates, size=n_drop, replace=False)
     return rows[~np.isin(rows, dropped)]
 
