@@ -21,7 +21,7 @@ from torch import nn
 
 from cxr.config import nih_processed_dir
 from cxr.data import ProcessedData, load_processed, make_dataset, make_loader
-from cxr.engine import predict
+from cxr.engine import predict, saved_setting
 from cxr.masks import MASKS, masked_share
 from cxr.metrics import evaluate_predictions
 from cxr.models import USES_IMAGES, build_model
@@ -45,7 +45,7 @@ def check_same_data(data, cfg: dict, run_name: str) -> None:
     expected = cfg.get("n_train")
     if expected is None:
         return
-    actual = len(data.rows("train", cfg.get("train_subset")))
+    actual = len(data.train_rows(cfg.get("train_subset"), saved_setting(cfg, "balance_view")))
     if actual != expected:
         raise ValueError(
             f"{data.directory} does not match the data {run_name} was trained on ({actual:,} training images "

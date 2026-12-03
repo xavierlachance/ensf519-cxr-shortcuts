@@ -9,7 +9,16 @@ import pytest
 import torch
 from PIL import Image
 
-from cxr.data import ImageDataset, MetaDataset, load_processed, make_dataset, make_loader
+from cxr.data import (
+    ImageDataset,
+    MetaDataset,
+    balance_view_rows,
+    load_processed,
+    make_dataset,
+    make_loader,
+    n_to_balance,
+    view_finding_rates,
+)
 from cxr.preprocess import preprocess_images, to_gray_resized
 
 
@@ -101,3 +110,64 @@ def test_preprocess_images_from_archive(tmp_path):
 
     with pytest.raises(SystemExit, match="not found"):
         preprocess_images(raw, out, [*image_ids, "00000004_000.png"], size=16, workers=1)
+
+
+def sick(labels: np.ndarray) -> np.ndarray:
+    return labels.sum(axis=1) > 0
+
+
+def test_n_to_balance_by_hand():
+    views = np.array(["AP"] * 10 + ["PA"] * 10)
+    labels = np.zeros((20, 14), dtype=np.float32)
+    labels[:6, 0] = 1  # 6 of 10 AP images have a finding
+    labels[10:13, 3] = 1  # 3 of 10 PA images: rate 0.3
+    rows = np.arange(20)
+    assert n_to_balance(rows, views, labels) == 4  # (6 - 0.3 * 10) / 0.7 = 4.29: 2 of 6 AP images left, rate 0.33
+    kept = balance_view_rows(rows, views, labels, "balanced")
+    assert len(kept) == 16 and set(range(6, 20)) <= set(kept.tolist())  # only sick AP images were dropped
+    assert n_to_balance(rows, views[::-1], labels) == 0  # AP is not the sicker view: nothing to drop
+    assert np.array_equal(balance_view_rows(rows, views, labels, "none"), rows)
+    with pytest.raises(ValueError, match="balance_view"):
+        balance_view_rows(rows, views, labels, "AP_only")
+
+
+def test_balanced_training_set_equalises_any_finding_rates(synthetic_dir):
+    data = load_processed(synthetic_dir)
+    train = data.rows("train")
+    views, labels = data.views, data.labels
+    before = view_finding_rates(train, views, labels)
+    assert before["AP"]["any_finding_rate"] > before["PA"]["any_finding_rate"]  # AP is sicker in the fake data
+
+    kept = balance_view_rows(train, views, labels, "balanced")
+    dropped = np.setdiff1d(train, kept)
+    assert len(dropped) == n_to_balance(train, views, labels) > 0
+    assert np.all(views[dropped] == "AP") and np.all(sick(labels[dropped]))  # only AP images with a finding
+    assert np.array_equal(kept, train[np.isin(train, kept)])  # a subset of the training rows, order kept
+    ap, pa = kept[views[kept] == "AP"], kept[views[kept] == "PA"]
+    assert np.array_equal(pa, train[views[train] == "PA"])  # PA untouched
+    rate_pa = sick(labels[pa]).mean()
+    assert abs(sick(labels[ap]).sum() - rate_pa * len(ap)) <= 1  # equal rates, within one image
+    after = view_finding_rates(kept, views, labels)
+    assert after["n_images"] == len(kept) and after["AP"]["n_images"] == len(ap)
+    assert after["AP"]["any_finding_rate"] == pytest.approx(rate_pa, abs=1 / len(ap))
+    assert set(after["AP"]["finding_rates"]) == set(after["PA"]["finding_rates"]) and len(after["PA"]["finding_rates"]) == 14
+
+    assert np.array_equal(kept, balance_view_rows(train, views, labels, "balanced"))  # deterministic
+    assert np.array_equal(kept, data.train_rows(balance_view="balanced"))
+
+
+def test_random_control_drops_as_many_images_from_all_training_images(synthetic_dir):
+    data = load_processed(synthetic_dir)
+    train = data.rows("train")
+    views, labels = data.views, data.labels
+    balanced = balance_view_rows(train, views, labels, "balanced")
+    control = balance_view_rows(train, views, labels, "random")
+    dropped = np.setdiff1d(train, control)
+    assert len(control) == len(balanced) < len(train)  # same size as the T1 training set
+    assert np.all(np.isin(dropped, train))
+    assert (views[dropped] == "PA").any() and (~sick(labels[dropped])).any()  # drawn from all images, not sick AP
+    assert np.array_equal(control, balance_view_rows(train, views, labels, "random"))  # deterministic
+    assert np.array_equal(control, data.train_rows(balance_view="random"))
+    for split in ("val", "test"):  # only training rows can be dropped
+        assert not np.isin(data.rows(split), dropped).any()
+        assert not np.isin(data.rows(split), np.setdiff1d(train, balanced)).any()

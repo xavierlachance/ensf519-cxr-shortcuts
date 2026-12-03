@@ -25,6 +25,9 @@ class AugmentSettings:
 PRESETS: dict[str, AugmentSettings | None] = {
     "none": None,
     "light": AugmentSettings(max_rotation_deg=7.0, scale=(0.9, 1.1), max_shift=0.05, brightness=0.1, contrast=0.1),
+    # Shortcut test T5 (proposal Table 3: "random zoom and contrast changes" that remove the AP look). Mostly
+    # larger zoom and contrast changes than "light", so the framing and exposure no longer give the view away.
+    "strong": AugmentSettings(max_rotation_deg=10.0, scale=(0.75, 1.25), max_shift=0.10, brightness=0.15, contrast=0.4),
 }
 
 

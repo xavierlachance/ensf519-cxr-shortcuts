@@ -493,7 +493,7 @@ def _print_probe(test: str, result: dict) -> None:
 def _shortcut_runs(directory: Path, include_subsets: bool = False) -> dict[str, list[Path]]:
     """Run folders with any shortcut output, grouped by experiment (folder name without the seed), by seed.
     Fails, as cxr.summarize does, if an experiment repeats a seed or mixes training settings."""
-    from cxr.summarize import EXPERIMENT_KEYS, check_experiments, experiment_name
+    from cxr.summarize import check_experiments, experiment_name, experiment_settings
 
     groups: dict[str, list[dict]] = {}
     outputs = ("box_occlusion.csv", "gradcam_boxes.csv", "view_probe_features.npz")
@@ -505,7 +505,7 @@ def _shortcut_runs(directory: Path, include_subsets: bool = False) -> dict[str, 
         if cfg.get("train_subset") and not include_subsets:
             continue
         groups.setdefault(experiment_name(run_dir.name), []).append(
-            {"name": run_dir.name, "seed": cfg["seed"], "settings": {k: cfg.get(k) for k in EXPERIMENT_KEYS}, "dir": run_dir}
+            {"name": run_dir.name, "seed": cfg["seed"], "settings": experiment_settings(cfg), "dir": run_dir}
         )
     check_experiments(groups, directory)
     return {exp: [r["dir"] for r in sorted(items, key=lambda r: r["seed"])] for exp, items in groups.items()}

@@ -4,9 +4,12 @@
     python -m cxr.train --model A --seed 0 --train-subset 20000          # pilot on about 20k images
     python -m cxr.train --model B --seed 0 --resume                      # continue after a time limit
     python -m cxr.train --model baseline --seed 0 --evaluate             # needs only metadata.csv
+    python -m cxr.train --model B --seed 0 --run-name B_T1_s0 --balance-view balanced   # shortcut test T1
+    python -m cxr.train --model B --seed 0 --run-name B_T5_s0 --augment strong          # shortcut test T5
 
 Runs are saved in outputs/runs/<model>_s<seed>[_sub<N>]/ (or $CXR_RUNS_DIR). --evaluate runs cxr.evaluate
-on the full test set when training ends.
+on the full test set when training ends. Give runs that change a setting their own --run-name (B_T1_s0, not
+B_s0), so cxr.summarize groups them as their own experiment.
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ from pathlib import Path
 
 from cxr.augment import PRESETS
 from cxr.config import runs_dir
-from cxr.data import load_processed
+from cxr.data import BALANCE_VIEW_MODES, load_processed
 from cxr.engine import TrainConfig, fit
 from cxr.evaluate import evaluate_run, print_metrics
 from cxr.models import MODEL_NAMES, USES_IMAGES
@@ -47,6 +50,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--patience", type=int)
     parser.add_argument("--augment", choices=sorted(PRESETS))
     parser.add_argument("--train-subset", type=int, help="about this many training images (whole patients)")
+    parser.add_argument(
+        "--balance-view", choices=BALANCE_VIEW_MODES,
+        help="shortcut test T1: balanced drops sick AP training images until AP and PA have the same rate of any "
+        "finding; random drops as many images at random (size control). Default: none",
+    )
     parser.add_argument("--val-subset", type=int)
     parser.add_argument("--max-steps-per-epoch", type=int, help="for quick smoke tests")
     parser.add_argument("--image-size", type=int, help="use images_<size>.npy")
@@ -66,6 +74,7 @@ def main(argv: list[str] | None = None) -> None:
         patience=args.patience,
         augment=args.augment,
         train_subset=args.train_subset,
+        balance_view=args.balance_view,
         val_subset=args.val_subset,
         max_steps_per_epoch=args.max_steps_per_epoch,
         image_size=args.image_size,
@@ -79,7 +88,7 @@ def main(argv: list[str] | None = None) -> None:
         parser.error(f"{run_dir} already has a checkpoint: add --resume to continue it, or choose another --run-name")
     device = get_device(args.device)
     summary = fit(cfg, data, run_dir, resume=args.resume, device=device)
-    print(json.dumps(summary, indent=2))
+    print(json.dumps({k: v for k, v in summary.items() if k != "balance_view"}, indent=2))  # balancing: logged above
     if args.evaluate:
         metrics = evaluate_run(run_dir, data_dir=data.directory, device=device, num_workers=args.num_workers)
         print_metrics(metrics)

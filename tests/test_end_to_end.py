@@ -14,7 +14,7 @@ from cxr import train as train_cli
 from cxr.data import load_processed
 from cxr.engine import TrainConfig, fit
 from cxr.evaluate import evaluate_run
-from cxr.summarize import experiment_name, summarize
+from cxr.summarize import experiment_name, summarize, view_gap_table
 from cxr.synthetic import make_synthetic
 from cxr.utils import load_json, save_json
 
@@ -228,3 +228,116 @@ def test_densenet_models_cli_and_comparisons(synthetic_dir, tmp_path):
     comparisons = summarize(tmp_path, out, out, n_boot=20)["comparisons"]
     assert set(comparisons["comparison"]) == {"C - B", "C - C_noview", "C_noview - B"}
     assert len(comparisons) == 9  # 3 comparisons x (all, AP, PA)
+
+
+def test_t1_and_t5_training_cli_end_to_end(synthetic_dir, tmp_path):
+    """A tiny B run with the T1 view balancing and the T5 augmentation: trains, saves the balancing counts and
+    rates, evaluates on the unchanged test set (the data check must expect the reduced training set) and resumes."""
+    data = load_processed(synthetic_dir)
+    args = ["--model", "B", "--data", str(synthetic_dir), "--runs-dir", str(tmp_path), "--epochs", "1",
+            "--batch-size", "8", "--max-steps-per-epoch", "2", "--no-pretrained", "--device", "cpu",
+            "--num-workers", "0", "--run-name", "X_s0", "--balance-view", "balanced", "--augment", "strong"]
+    train_cli.main(args)
+    run = tmp_path / "X_s0"
+    cfg = load_json(run / "config.json")
+    assert cfg["balance_view"] == "balanced" and cfg["augment"] == "strong"
+    kept = data.train_rows(balance_view="balanced")
+    assert cfg["n_train"] == len(kept) < len(data.rows("train"))
+    assert cfg["n_val"] == len(data.rows("val"))  # validation unchanged
+    summary = load_json(run / "train_summary.json")
+    balance = summary["balance_view"]
+    assert summary["n_train"] == len(kept) and balance["mode"] == "balanced"
+    assert balance["n_dropped"] == len(data.rows("train")) - len(kept)
+    assert balance["before"]["n_images"] == len(data.rows("train")) and balance["after"]["n_images"] == len(kept)
+    before, after = balance["before"], balance["after"]
+    assert before["AP"]["any_finding_rate"] > before["PA"]["any_finding_rate"]
+    assert after["AP"]["any_finding_rate"] == pytest.approx(after["PA"]["any_finding_rate"], abs=1 / after["AP"]["n_images"])
+    assert after["PA"] == before["PA"]
+
+    evaluate_run(run, n_boot=20, device=CPU)
+    assert np.array_equal(np.load(run / "test_preds.npz")["rows"], data.rows("test"))  # test set unchanged
+
+    train_cli.main([*args, "--resume"])  # same settings: resumes (already done)
+    with pytest.raises(ValueError, match="balance_view"):
+        train_cli.main([*args[:-4], "--augment", "strong", "--balance-view", "random", "--resume"])
+
+
+def test_runs_saved_before_balance_view_still_resume_evaluate_and_group(synthetic_dir, tmp_path):
+    data = load_processed(synthetic_dir)
+    cfg = TrainConfig.for_model("A", seed=0, epochs=1, batch_size=32)
+    run = tmp_path / "A_s0"
+    fit(cfg, data, run, device=CPU, log=quiet)
+    checkpoint = torch.load(run / "last.pt", weights_only=False)  # make it look like a run from before T1
+    del checkpoint["config"]["balance_view"]
+    torch.save(checkpoint, run / "last.pt")
+    saved = load_json(run / "config.json")
+    del saved["balance_view"]
+    save_json(saved, run / "config.json")
+    fit(cfg, data, run, resume=True, device=CPU, log=quiet)  # a missing balance_view means "none"
+    with pytest.raises(ValueError, match="balance_view"):
+        fit(dataclasses.replace(cfg, balance_view="balanced"), data, run, resume=True, device=CPU, log=quiet)
+
+    runs = tmp_path / "runs"
+    fake_run(runs, "B_s0", data, "B", 0)
+    old = load_json(runs / "B_s0" / "config.json")
+    del old["balance_view"]
+    save_json(old, runs / "B_s0" / "config.json")
+    fake_run(runs, "B_s1", data, "B", 1)  # new config: balance_view "none"
+    summary = summarize(runs, tmp_path / "out", tmp_path / "out", n_boot=20)["summary"].set_index(["model", "stratum"])
+    assert summary.loc[("B", "all"), "n_seeds"] == 2
+
+
+def test_view_gap_table_by_hand():
+    point = {("E", "all"): 0.80, ("E", "AP"): 0.76, ("E", "PA"): 0.80, ("F", "all"): 0.79, ("F", "AP"): 0.77, ("F", "PA"): 0.79}
+    rng = np.random.default_rng(0)
+    boot = {key: value + 0.01 * rng.standard_normal(200) for key, value in point.items()}
+    boot["F", "AP"][3] = np.nan  # a resample where a finding had no positive image
+    table = view_gap_table(point, boot, ["E", "F"], [("E", "E"), ("E", "F")]).set_index(["name", "gap"])
+    assert table.loc[("E", "AP - PA"), "value"] == pytest.approx(-0.04)
+    assert table.loc[("E", "all - mean(AP, PA)"), "value"] == pytest.approx(0.02)
+    low, high = np.percentile(boot["E", "AP"] - boot["E", "PA"], [2.5, 97.5])
+    assert table.loc[("E", "AP - PA"), ["ci_low", "ci_high"]].tolist() == pytest.approx([low, high])
+    same = table.loc["E - E"]  # an experiment compared with itself: exactly 0 with CI [0, 0]
+    assert (same[["value", "ci_low", "ci_high"]].to_numpy() == 0).all() and not same["ci_excludes_zero"].any()
+    diff = table.loc[("E - F", "all - mean(AP, PA)")]
+    assert diff["value"] == pytest.approx(0.02 - 0.01) and diff["boot_dropped"] == 1
+    assert table.loc[("E - F", "AP - PA"), "kind"] == "difference" and table.loc[("F", "AP - PA"), "boot_dropped"] == 1
+
+
+def test_summarize_view_gaps_are_paired_across_strata_and_experiments(synthetic_dir, tmp_path):
+    from cxr.metrics import PatientBootstrap, bootstrap_means, defined_labels, percentile_ci, strata_masks
+
+    data = load_processed(synthetic_dir)
+    runs = tmp_path / "runs"
+    for seed in (0, 1):
+        fake_run(runs, f"B_s{seed}", data, "B", seed)
+        fake_run(runs, f"B_T1_s{seed}", data, "B", seed, balance_view="balanced")  # same predictions as B
+    fake_run(runs, "B_T1rand_s0", data, "B", 2, balance_view="random")
+    fake_run(runs, "B_T5_s0", data, "B", 3, augment="strong")
+    out = tmp_path / "out"
+    tables = summarize(runs, out, out, n_boot=30)
+    gaps = tables["view_gap"].set_index(["name", "gap"])
+    summary = tables["summary"].set_index(["model", "stratum"])["mean_auroc"]
+
+    assert set(tables["comparisons"]["comparison"]) == {"B_T1 - B", "B_T1 - B_T1rand", "B_T1rand - B", "B_T5 - B"}
+    for name in ("B", "B_T1", "B_T1rand", "B_T5"):
+        assert gaps.loc[(name, "AP - PA"), "value"] == pytest.approx(summary[name, "AP"] - summary[name, "PA"])
+        expected = summary[name, "all"] - (summary[name, "AP"] + summary[name, "PA"]) / 2
+        assert gaps.loc[(name, "all - mean(AP, PA)"), "value"] == pytest.approx(expected)
+    same = gaps.loc["B_T1 - B"]  # identical predictions: the paired difference is exactly 0, CI [0, 0]
+    assert (same[["value", "ci_low", "ci_high"]].to_numpy() == 0).all()
+    assert {"B_T1 - B_T1rand", "B_T1rand - B", "B_T5 - B"} <= set(gaps.index.get_level_values("name"))
+
+    # Recompute B's AP - PA CI by hand: one patient bootstrap, the same resamples in both strata, seeds averaged.
+    test = np.load(runs / "B_s0" / "test_preds.npz")
+    labels, masks = test["labels"].astype(bool), strata_masks(test["view"].astype(str))
+    boot = PatientBootstrap(test["patient_id"], 30, 0)
+    means = {}
+    for stratum in ("AP", "PA"):
+        resampled = np.mean([boot.per_label(labels, np.load(runs / f"B_s{s}" / "test_preds.npz")["probs"], masks[stratum])
+                             for s in (0, 1)], axis=0)
+        means[stratum] = bootstrap_means(resampled, defined_labels(labels, masks[stratum]))
+    low, high = percentile_ci(means["AP"] - means["PA"])
+    assert gaps.loc[("B", "AP - PA"), ["ci_low", "ci_high"]].tolist() == pytest.approx([low, high])
+
+    assert (out / "view_gap.csv").exists() and "## View gaps" in (out / "results.md").read_text()

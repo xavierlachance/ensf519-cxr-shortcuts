@@ -120,3 +120,21 @@ def test_patient_bootstrap_means_match_explicit_resampling():
         expected = np.repeat(values[keep], repeats).mean() if repeats.sum() else np.nan
         assert means[b] == pytest.approx(expected, nan_ok=True)
     assert np.isnan(boot.means(np.full(len(patients), np.nan))).all()
+
+
+def test_strata_share_the_same_patient_resamples():
+    """The AP and PA bootstrap AUROCs of resample b weight each image by the draws of its patient in that same
+    resample, so AP - PA per resample is a paired difference (patients can have images of both views)."""
+    rng = np.random.default_rng(6)
+    patients = np.repeat(np.arange(60), rng.integers(1, 5, 60))
+    views = np.where(rng.random(len(patients)) < 0.4, "AP", "PA")
+    labels = (rng.random((len(patients), 2)) < 0.3).astype(np.uint8)
+    probs = 0.3 * labels + rng.random(labels.shape)
+    boot = PatientBootstrap(patients, n_boot=40, seed=2)
+    for view in ("AP", "PA"):
+        mask = views == view
+        samples = boot.per_label(labels, probs, mask)
+        for b in (0, 13, 39):
+            weights = boot.sample_weights(b)[mask]
+            expected = [auroc(labels[mask, j], probs[mask, j], sample_weight=weights) for j in range(2)]
+            assert np.allclose(samples[b], expected, equal_nan=True)
