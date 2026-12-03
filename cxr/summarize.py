@@ -15,7 +15,12 @@ differences are paired. A difference "counts" only if its CI excludes zero. Mean
 positive and negative images in that subset (n_labels); resamples in which one of them has no positive
 image are left out (boot_dropped).
 
-Writes outputs/results/{summary,edited_images,per_label,comparisons,view_only}.csv, a markdown report
+The view-gap table (view_gap.csv) gives, per model experiment, AP - PA mean AUROC and all - mean(AP, PA) (how
+much the pooled score gains from ranking AP against PA images), each stratum averaged over the n_labels findings
+defined in all three strata, and for each planned comparison the difference of each gap (for example gap(B_T1) - gap(B), shortcut test T1). All strata and experiments share the same patient
+resamples, so these differences are paired too.
+
+Writes outputs/results/{summary,edited_images,per_label,comparisons,view_gap,view_only}.csv, a markdown report
 outputs/results/results.md and the figure assets/auroc_by_view.png.
 """
 
@@ -29,6 +34,7 @@ import numpy as np
 import pandas as pd
 
 from cxr.config import LABELS, PROJECT_ROOT, runs_dir
+from cxr.engine import saved_setting
 from cxr.metrics import (
     STRATA,
     PatientBootstrap,
@@ -43,13 +49,24 @@ from cxr.metrics import (
 from cxr.models import MODEL_NAMES
 from cxr.utils import load_json
 
-COMPARISONS = [("B", "A"), ("B", "baseline"), ("C", "B"), ("C", "C_noview"), ("C_noview", "B")]
+COMPARISONS = [
+    ("B", "A"), ("B", "baseline"), ("C", "B"), ("C", "C_noview"), ("C_noview", "B"),
+    # Retraining shortcut tests on B: T1 (view-balanced training set), its control T1rand, and T5.
+    ("B_T1", "B"), ("B_T1", "B_T1rand"), ("B_T1rand", "B"), ("B_T5", "B"),
+]
 SEED_TOKEN = re.compile(r"_s\d+(?=_|$)")
 # Settings that define an experiment: runs grouped together must agree on all of them (the seed may differ).
 EXPERIMENT_KEYS = (
     "model", "epochs", "batch_size", "lr", "weight_decay", "pct_start", "patience", "pos_weight_max",
-    "augment", "amp", "pretrained", "train_subset", "val_subset", "max_steps_per_epoch", "image_size",
+    "augment", "amp", "pretrained", "train_subset", "val_subset", "max_steps_per_epoch", "image_size", "balance_view",
 )
+VIEW_GAPS = ("AP - PA", "all - mean(AP, PA)")
+
+
+def experiment_settings(cfg: dict) -> dict:
+    """The EXPERIMENT_KEYS of a run's config.json; settings added later get their default (old runs had
+    balance_view "none" before it existed), so old and new runs of the same experiment still group."""
+    return {k: saved_setting(cfg, k) for k in EXPERIMENT_KEYS}
 
 
 def experiment_name(run_name: str) -> str:
@@ -95,7 +112,7 @@ def load_runs(directory: Path, split: str = "test", include_subsets: bool = Fals
         if cfg.get("train_subset") and not include_subsets:
             continue
         run_name = config_path.parent.name
-        settings = {k: cfg.get(k) for k in EXPERIMENT_KEYS}
+        settings = experiment_settings(cfg)
         for preds_path, variant in files:
             if variant:
                 check_same_checkpoint(config_path.parent, split, variant)
@@ -140,6 +157,41 @@ def check_experiments(runs: dict[str, list[dict]], directory: Path) -> None:
                     f"{first['name']} and {run['name']} are grouped as experiment {experiment!r} but have different "
                     f"settings {changed}. Rename one of the folders (e.g. B_lr1e-4_s0) or move it out of {directory}."
                 )
+
+
+def view_gaps(point: dict, boot: dict, model: str) -> dict[str, tuple[float, np.ndarray]]:
+    """The two view gaps of one experiment from its mean AUROC per stratum: point estimate and bootstrap resamples.
+    point[(model, stratum)] is a float and boot[(model, stratum)] an array [n_boot] with the same resamples in
+    every stratum, so each resample's gap compares AP and PA on the same drawn patients."""
+    return {
+        "AP - PA": (point[model, "AP"] - point[model, "PA"], boot[model, "AP"] - boot[model, "PA"]),
+        "all - mean(AP, PA)": (
+            point[model, "all"] - (point[model, "AP"] + point[model, "PA"]) / 2,
+            boot[model, "all"] - (boot[model, "AP"] + boot[model, "PA"]) / 2,
+        ),
+    }
+
+
+def view_gap_table(point: dict, boot: dict, models: list[str], pairs: list[tuple[str, str]]) -> pd.DataFrame:
+    """view_gap.csv: each experiment's two view gaps, then each pair's difference of gaps (a - b), with 95% CIs.
+    A NaN resample (a finding without positives in it) is left out of the CI and counted in boot_dropped."""
+    rows = []
+
+    def add(name: str, kind: str, gap: str, value: float, samples: np.ndarray) -> None:
+        low, high = percentile_ci(samples)
+        rows.append({"name": name, "kind": kind, "gap": gap, "value": value, "ci_low": low, "ci_high": high,
+                     "ci_excludes_zero": bool(low > 0 or high < 0), "boot_dropped": int(np.isnan(samples).sum())})
+
+    gaps = {model: view_gaps(point, boot, model) for model in dict.fromkeys([*models, *(m for p in pairs for m in p)])}
+    for model in models:
+        for gap, (value, samples) in gaps[model].items():
+            add(model, "experiment", gap, value, samples)
+    for a, b in pairs:
+        for gap in VIEW_GAPS:
+            (value_a, samples_a), (value_b, samples_b) = gaps[a][gap], gaps[b][gap]
+            add(f"{a} - {b}", "difference", gap, value_a - value_b, samples_a - samples_b)
+    columns = ["name", "kind", "gap", "value", "ci_low", "ci_high", "ci_excludes_zero", "boot_dropped"]
+    return pd.DataFrame(rows, columns=columns)
 
 
 def markdown_table(df: pd.DataFrame, floatfmt: str = ".4f") -> str:
@@ -188,12 +240,16 @@ def summarize(
                 point[key] = per_label_auroc(labels, run["probs"], masks[stratum])
                 samples[key] = boot.per_label(labels, run["probs"], masks[stratum])
 
-    def seed_average(model: str, seeds: list[int], stratum: str) -> tuple[float, np.ndarray, np.ndarray]:
-        """Mean AUROC over seeds (point estimate), its bootstrap resamples and the per-seed means."""
-        seed_means = bootstrap_means(np.stack([point[model, s, stratum] for s in seeds]), used[stratum])
+    def seed_average(
+        model: str, seeds: list[int], stratum: str, findings: np.ndarray | None = None
+    ) -> tuple[float, np.ndarray, np.ndarray]:
+        """Mean AUROC over seeds (point estimate), its bootstrap resamples and the per-seed means, over the
+        findings defined in the stratum (or the given findings mask)."""
+        findings = used[stratum] if findings is None else findings
+        seed_means = bootstrap_means(np.stack([point[model, s, stratum] for s in seeds]), findings)
         # Undefined labels give NaN in the same resamples for every seed, so averaging seeds keeps them NaN.
         resampled = np.mean([samples[model, s, stratum] for s in seeds], axis=0)
-        return float(np.mean(seed_means)), bootstrap_means(resampled, used[stratum]), seed_means
+        return float(np.mean(seed_means)), bootstrap_means(resampled, findings), seed_means
 
     # Experiments on edited images ("B+border") are not models: they go into their own table (edited_images.csv)
     # and the comparisons, not into the model summary, per-finding table and figure.
@@ -259,6 +315,20 @@ def summarize(
                 }
             )
 
+    model_experiments = [m for m in models if base_experiment(m) == m]
+    model_pairs = [(a, b) for a, b in COMPARISONS if a in model_experiments and b in model_experiments]
+    # The gaps subtract stratum means, so all three average the same findings: those defined in every stratum.
+    # (When every stratum has all its findings defined, these equal the summary means.)
+    common = used["all"] & used["AP"] & used["PA"]
+    gap_point, gap_boot = {}, {}
+    for model in model_experiments:
+        for stratum in STRATA:
+            gap_point[model, stratum], gap_boot[model, stratum], _ = seed_average(
+                model, seeds_of[model], stratum, common
+            )
+    view_gap = view_gap_table(gap_point, gap_boot, model_experiments, model_pairs)
+    view_gap.insert(3, "n_labels", int(common.sum()))
+
     view_only = view_only_auroc(labels, views)
     either_way = np.maximum(view_only, 1 - view_only)  # AP may signal a finding, or PA may (e.g. Hernia)
     summary_columns = [
@@ -272,6 +342,7 @@ def summarize(
         "comparisons": pd.DataFrame(
             comparisons, columns=["comparison", "stratum", "difference", "ci_low", "ci_high", "ci_excludes_zero"]
         ),
+        "view_gap": view_gap,
         "view_only": pd.DataFrame(
             {
                 "label": [*LABELS, "mean"],
@@ -310,6 +381,14 @@ def _write_markdown(tables: dict[str, pd.DataFrame], runs: dict, path: Path, spl
         "blacked out, minus without (only seeds evaluated both ways). A fall whose CI excludes zero means the "
         "models use what is in the border or corners (for example text markers).",
         markdown_table(tables["comparisons"]) if len(tables["comparisons"]) else "_Needs two models._",
+        "## View gaps (shortcut test T1)",
+        "`AP - PA`: mean AUROC inside AP images minus inside PA images. `all - mean(AP, PA)`: the pooled score minus "
+        "the mean of the two views; above 0 means part of the pooled score comes from ranking AP images (sicker on "
+        "average) above PA images, which the view alone can do. A `difference` row is the gap of the first experiment "
+        "minus the second's, paired on the same patient resamples: for `B_T1 - B`, a CI below 0 on `all - mean(AP, "
+        "PA)` means balancing the views in training removed some of that gain; compare with `B_T1 - B_T1rand` (as "
+        "many images and images with a finding, views not balanced) to rule out the smaller, less sick training set.",
+        markdown_table(tables["view_gap"]) if len(tables["view_gap"]) else "_No model evaluated._",
         "## Per-finding AUROC (all test images, mean over seeds)",
         markdown_table(wide),
         "## AUROC of the view alone (score: AP = 1; best direction = max(AUROC, 1 - AUROC))",
@@ -363,6 +442,9 @@ def main(argv: list[str] | None = None) -> None:
     if len(tables["comparisons"]):
         print()
         print(markdown_table(tables["comparisons"]))
+    if len(tables["view_gap"]):
+        print()
+        print(markdown_table(tables["view_gap"]))
     print(f"\nWrote {args.out} and {args.assets / 'auroc_by_view.png'}")
 
 

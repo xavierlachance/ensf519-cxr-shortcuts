@@ -16,7 +16,7 @@ from torch import nn
 
 from cxr.augment import augment_batch
 from cxr.config import LABELS
-from cxr.data import ProcessedData, make_dataset, make_loader
+from cxr.data import ProcessedData, make_dataset, make_loader, view_finding_rates
 from cxr.metrics import nanmean, per_label_auroc
 from cxr.models import USES_IMAGES, build_model
 from cxr.utils import default_num_workers, get_device, save_json, seed_everything
@@ -35,8 +35,15 @@ MODEL_DEFAULTS: dict[str, dict] = {
 # Settings that define the run; resuming with any of them changed would silently mix two different runs.
 RESUME_MUST_MATCH = (
     "model", "seed", "epochs", "batch_size", "lr", "weight_decay", "pct_start",
-    "augment", "train_subset", "val_subset", "max_steps_per_epoch", "image_size",
+    "augment", "train_subset", "val_subset", "max_steps_per_epoch", "image_size", "balance_view",
 )
+# Values of settings added later, for checkpoints and configs saved before they existed.
+SETTING_DEFAULTS = {"balance_view": "none"}
+
+
+def saved_setting(saved: dict, key: str):
+    """A setting from a saved config, with SETTING_DEFAULTS for settings older runs did not record."""
+    return saved.get(key, SETTING_DEFAULTS.get(key))
 
 
 @dataclass
@@ -58,6 +65,7 @@ class TrainConfig:
     max_steps_per_epoch: int | None = None  # for smoke tests
     num_workers: int | None = None
     image_size: int | None = None
+    balance_view: str = "none"  # shortcut test T1: none, balanced (AP and PA equally sick) or random (its control)
 
     @classmethod
     def for_model(cls, model: str, **overrides) -> TrainConfig:
@@ -184,7 +192,20 @@ def fit(
     if uses_images and device.type == "cuda" and hasattr(model, "use_channels_last"):
         model = model.use_channels_last()
 
-    train_rows = data.rows("train", cfg.train_subset)
+    train_rows = data.train_rows(cfg.train_subset, cfg.balance_view)
+    balance = None
+    if cfg.balance_view != "none":
+        before = view_finding_rates(data.rows("train", cfg.train_subset), data.views, data.labels)
+        after = view_finding_rates(train_rows, data.views, data.labels)
+        balance = {
+            "mode": cfg.balance_view, "n_dropped": before["n_images"] - after["n_images"], "before": before, "after": after,
+        }
+        log(f"balance_view={cfg.balance_view}: kept {after['n_images']:,} of {before['n_images']:,} training images "
+            f"({balance['n_dropped']:,} dropped)")
+        for name, rates in (("before", before), ("after", after)):
+            ap, pa = (rates[v]["any_finding_rate"] for v in ("AP", "PA"))
+            log(f"  {name}: AP {rates['AP']['n_images']:,} images, any finding {'-' if ap is None else f'{ap:.2%}'}; "
+                f"PA {rates['PA']['n_images']:,} images, any finding {'-' if pa is None else f'{pa:.2%}'}")
     val_rows = data.rows("val", cfg.val_subset)
     workers = cfg.num_workers if cfg.num_workers is not None else default_num_workers()
     pin = device.type == "cuda"
@@ -221,9 +242,9 @@ def fit(
         # optimizer state to the model's device.
         checkpoint = torch.load(last_path, map_location="cpu", weights_only=False)
         changed = {
-            key: (checkpoint["config"].get(key), getattr(cfg, key))
+            key: (saved_setting(checkpoint["config"], key), getattr(cfg, key))
             for key in RESUME_MUST_MATCH
-            if checkpoint["config"].get(key) != getattr(cfg, key)
+            if saved_setting(checkpoint["config"], key) != getattr(cfg, key)
         }
         if changed:
             raise ValueError(f"Cannot resume {run_dir.name} with different settings (saved, new): {changed}")
@@ -314,6 +335,9 @@ def fit(
         "best_val_mean_auroc": state["best_val_auroc"],
         "stopped_early": stopped_early,
         "total_seconds": round(sum(h["seconds"] for h in state["history"]), 1),
+        "n_train": len(train_rows),
     }
+    if balance is not None:
+        summary["balance_view"] = balance
     save_json(summary, run_dir / "train_summary.json")
     return summary

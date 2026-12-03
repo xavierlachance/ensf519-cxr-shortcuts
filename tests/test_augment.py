@@ -26,3 +26,15 @@ def test_each_image_gets_its_own_transform():
     x = torch.rand(1, 1, 32, 32).repeat(4, 1, 1, 1)
     y = augment_batch(x, "light")
     assert not torch.allclose(y[0], y[1])
+
+
+def test_strong_preset_keeps_shape_and_range():
+    torch.manual_seed(1)
+    x = torch.rand(16, 1, 32, 32)
+    y = augment_batch(x, "strong")
+    assert y.shape == x.shape and y.min() >= 0 and y.max() <= 1
+    assert not torch.allclose(y, x)
+    strong, light = PRESETS["strong"], PRESETS["light"]
+    assert strong.scale[0] < light.scale[0] and strong.scale[1] > light.scale[1]  # more zoom
+    assert strong.contrast > light.contrast  # and more contrast change
+    assert torch.all(torch.linalg.det(random_affine(10_000, strong)[:, :, :2]) > 0)  # still never flips

@@ -50,6 +50,70 @@ def select_rows(metadata: pd.DataFrame, split: str, subset: int | None = None, s
     return rows[np.isin(patient_ids, patients[order[:n_take]])]
 
 
+BALANCE_VIEW_MODES = ("none", "balanced", "random")
+
+
+def n_to_balance(rows: np.ndarray, views: np.ndarray, labels: np.ndarray) -> int:
+    """How many AP images with at least one finding to drop so that AP and PA have the same rate of "any finding".
+
+    Dropping d such images from a AP images of which k have a finding gives the rate (k - d) / (a - d). Setting it
+    equal to the PA rate r gives d = (k - r * a) / (1 - r), rounded to the nearest whole image (so the remaining
+    AP count with a finding is within half an image of r times the AP count). 0 if AP is not the sicker view."""
+    rows = np.asarray(rows, dtype=np.int64)
+    views = np.asarray(views)[rows]
+    any_finding = np.asarray(labels)[rows].sum(axis=1) > 0
+    is_ap, is_pa = views == "AP", views == "PA"
+    if not is_ap.any() or not is_pa.any():
+        return 0
+    n_ap, k_ap = int(is_ap.sum()), int(any_finding[is_ap].sum())
+    rate_pa = float(any_finding[is_pa].mean())
+    if k_ap / n_ap <= rate_pa:
+        return 0
+    return min(k_ap, int(round((k_ap - rate_pa * n_ap) / (1 - rate_pa))))
+
+
+def balance_view_rows(
+    rows: np.ndarray, views: np.ndarray, labels: np.ndarray, mode: str = "none", seed: int = SPLIT_SEED
+) -> np.ndarray:
+    """The training rows for shortcut test T1 (rows kept in their order; views and labels cover all metadata rows).
+
+    none: all rows. balanced: drop randomly chosen AP images with at least one finding until AP and PA have the
+    same rate of "any finding" (see n_to_balance), so the view no longer predicts "sick". random: drop the same
+    number of images with at least one finding, chosen uniformly from both views (the control: the same number of
+    images, of images with a finding and the same overall rate as balanced, but the view hint intact; only which
+    view the dropped sick images come from differs). The fixed seed (not the run seed) gives every seed of an
+    experiment the same reduced training set."""
+    rows = np.asarray(rows, dtype=np.int64)
+    if mode not in BALANCE_VIEW_MODES:
+        raise ValueError(f"Unknown balance_view {mode!r}; choose from {BALANCE_VIEW_MODES}")
+    if mode == "none":
+        return rows
+    n_drop = n_to_balance(rows, views, labels)
+    sick = np.asarray(labels)[rows].sum(axis=1) > 0
+    if mode == "balanced":
+        sick &= np.asarray(views)[rows] == "AP"
+    candidates = rows[sick]
+    dropped = np.random.default_rng(seed).choice(candidates, size=n_drop, replace=False)
+    return rows[~np.isin(rows, dropped)]
+
+
+def view_finding_rates(rows: np.ndarray, views: np.ndarray, labels: np.ndarray) -> dict:
+    """Image counts and finding rates by view (AP, PA) on these rows: "any finding" and each of the 14 findings.
+    Rates of a view without images are None (null in JSON, which has no NaN)."""
+    rows = np.asarray(rows, dtype=np.int64)
+    v, y = np.asarray(views)[rows], np.asarray(labels)[rows] > 0
+    out: dict = {"n_images": int(len(rows))}
+    for view in ("AP", "PA"):
+        mask = v == view
+        n = int(mask.sum())
+        out[view] = {
+            "n_images": n,
+            "any_finding_rate": float(y[mask].any(axis=1).mean()) if n else None,
+            "finding_rates": {label: float(y[mask, j].mean()) if n else None for j, label in enumerate(LABELS)},
+        }
+    return out
+
+
 @dataclass
 class ProcessedData:
     """Everything training needs: metadata table, labels, patient information and the image array path."""
@@ -62,6 +126,10 @@ class ProcessedData:
 
     def rows(self, split: str, subset: int | None = None, seed: int = SPLIT_SEED) -> np.ndarray:
         return select_rows(self.metadata, split, subset, seed)
+
+    def train_rows(self, subset: int | None = None, balance_view: str = "none") -> np.ndarray:
+        """The rows a model trains on: the training split (or a subset), then the T1 view balancing if any."""
+        return balance_view_rows(self.rows("train", subset), self.views, self.labels, balance_view)
 
     @property
     def patient_ids(self) -> np.ndarray:
