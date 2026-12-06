@@ -226,7 +226,7 @@ TALC's GPU nodes have NVIDIA Tesla T4 GPUs (16 GB), shared by the whole course, 
 
 ```bash
 ssh <it_account>@talc.ucalgary.ca
-git clone https://github.com/xavierlachance/ensf519-cxr-shortcuts.git ENSF519_FinalProject   # while the repo is private: a GitHub token or SSH key
+git clone https://github.com/xavierlachance/ensf519-cxr-shortcuts.git ENSF519_FinalProject
 cd ENSF519_FinalProject
 bash talc/setup_env.sh               # once, on the login node: .venv with CUDA PyTorch, DenseNet weights
 ```
@@ -252,7 +252,6 @@ Teammates can split the runs across their own TALC accounts, for example `MODELS
 
 [`colab/train_colab.ipynb`](colab/train_colab.ipynb) trains and evaluates one model on a Colab T4:
 - the data comes from Google Drive,
-- the repo is cloned with a GitHub token stored in Colab Secrets,
 - checkpoints are saved to Drive, so it resumes after a disconnect.
 
 The setup steps are in the notebook.
