@@ -72,7 +72,10 @@ def test_train_evaluate_summarize(synthetic_dir, tmp_path):
     assert summary.loc[("A", "all"), "n_seeds"] == 2 and not np.isnan(summary.loc[("A", "all"), "sd_over_seeds"])
     assert summary.loc[("baseline", "all"), "n_seeds"] == 1
     assert tables["comparisons"].empty  # (A, baseline) is not one of the planned comparisons
-    for name in ("summary.csv", "per_label.csv", "comparisons.csv", "view_only.csv", "results.md", "auroc_by_view.png"):
+    for name in (
+        "summary.csv", "per_label.csv", "comparisons.csv", "view_only.csv", "results.md", "auroc_by_view.png",
+        "training_curves.png",
+    ):
         assert (out / name).exists()
 
 

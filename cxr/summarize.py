@@ -21,7 +21,8 @@ defined in all three strata, and for each planned comparison the difference of e
 resamples, so these differences are paired too.
 
 Writes outputs/results/{summary,edited_images,per_label,comparisons,view_gap,view_only}.csv, a markdown report
-outputs/results/results.md and the figure assets/auroc_by_view.png.
+outputs/results/results.md and the figures assets/auroc_by_view.png and assets/training_curves.png (validation
+mean AUROC and training loss per epoch, from each run's history.json).
 """
 
 from __future__ import annotations
@@ -61,6 +62,13 @@ EXPERIMENT_KEYS = (
     "augment", "amp", "pretrained", "train_subset", "val_subset", "max_steps_per_epoch", "image_size", "balance_view",
 )
 VIEW_GAPS = ("AP - PA", "all - mean(AP, PA)")
+# Colour and marker of each experiment in the training-curve figure, the same in every panel. The curves of B, C
+# and C_noview lie on top of each other, as do those of B and its retrained versions, so each of those groups has
+# colours that stay apart for colour-blind readers too; the markers also tell the lines apart in greyscale.
+CURVE_STYLE = {
+    "A": ("#6a4ce2", "D"), "B": ("#257de0", "o"), "C": ("#f47230", "s"), "C_noview": ("#00b894", "^"),
+    "baseline": ("#ee7fac", "v"), "B_T1": ("#008a17", "P"), "B_T1rand": ("#f2a600", "X"), "B_T5": ("#ec4647", "*"),
+}
 
 
 def experiment_settings(cfg: dict) -> dict:
@@ -357,7 +365,25 @@ def summarize(
     _write_markdown(tables, runs, out_dir / "results.md", split, n_boot)
     if len(tables["summary"]):
         _plot(tables["summary"], assets_dir / "auroc_by_view.png")
+    histories = training_histories(directory, runs)
+    if histories:
+        _plot_training_curves(histories, assets_dir / "training_curves.png")
     return tables
+
+
+def training_histories(directory: Path, runs: dict[str, list[dict]]) -> dict[str, list[list[dict]]]:
+    """Each experiment's history.json per seed (one entry per epoch), for the training-curve figure. Left out:
+    experiments on edited images ("B+border", which reuse the runs of their base experiment), pilot runs trained
+    on a subset (--include-subsets), and experiments with a run whose history.json is missing or empty."""
+    out = {}
+    for name in experiment_order(runs):
+        if base_experiment(name) != name or any(run["settings"]["train_subset"] for run in runs[name]):
+            continue
+        paths = [Path(directory) / run["name"] / "history.json" for run in runs[name]]
+        histories = [load_json(p) for p in paths] if all(p.exists() for p in paths) else []
+        if histories and all(histories):
+            out[name] = histories
+    return out
 
 
 def _write_markdown(tables: dict[str, pd.DataFrame], runs: dict, path: Path, split: str, n_boot: int) -> None:
@@ -398,15 +424,15 @@ def _write_markdown(tables: dict[str, pd.DataFrame], runs: dict, path: Path, spl
 
 
 def _plot(summary: pd.DataFrame, path: Path) -> None:
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    # A bare Figure rather than pyplot: it needs no display and leaves the backend alone, so a notebook that
+    # calls summarize() still shows its own plots.
+    from matplotlib.figure import Figure
 
     models = list(dict.fromkeys(summary["model"]))
     x = np.arange(len(models))
     width = 0.26
-    fig, ax = plt.subplots(figsize=(max(6.0, 1.5 * len(models) + 2), 3.8))
+    fig = Figure(figsize=(max(6.0, 1.5 * len(models) + 2), 3.8))
+    ax = fig.subplots()
     for k, (stratum, colour) in enumerate(zip(STRATA, ("#4c72b0", "#dd8452", "#55a868"))):
         rows = summary[summary["stratum"] == stratum].set_index("model").reindex(models)
         values = rows["mean_auroc"].to_numpy()
@@ -422,7 +448,69 @@ def _plot(summary: pd.DataFrame, path: Path) -> None:
     fig.tight_layout()
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=150)
-    plt.close(fig)
+
+
+def _curve_rows(names: list[str]) -> list[tuple[str, list[str]]]:
+    """Rows of the training-curve figure: the models, then the other experiments (such as B_T1, which retrains
+    B) together with the model each one retrains, as the reference."""
+    models = [n for n in names if n in MODEL_NAMES]
+    others = [n for n in names if n not in MODEL_NAMES]
+    rows = [("Models", models)] if models else []
+    if others:
+        bases = []
+        for name in others:
+            base = max((m for m in models if name.startswith(m + "_")), key=len, default=None)
+            if base and base not in bases:
+                bases.append(base)
+        title = f"Shortcut tests that retrain {' and '.join(bases)}" if bases else "Other experiments"
+        rows.append((title, bases + others))
+    return rows
+
+
+def _mean_curve(histories: list[list[dict]], key: str) -> tuple[np.ndarray, np.ndarray]:
+    """Epochs 1 to the longest run's last, and the mean of `key` over the seeds that reached each epoch."""
+    values = np.full((len(histories), max(h[-1]["epoch"] for h in histories)), np.nan)
+    for i, history in enumerate(histories):
+        for entry in history:
+            values[i, entry["epoch"] - 1] = entry[key]
+    return np.arange(1, values.shape[1] + 1), np.nanmean(values, axis=0)
+
+
+def _plot_training_curves(histories: dict[str, list[list[dict]]], path: Path) -> None:
+    """Validation mean AUROC and training loss per epoch, averaged over the seeds still training at that epoch
+    (early stopping ends seeds at different epochs). One row of two panels per group from _curve_rows. Sized for
+    a figure across both columns of a two-column paper."""
+    import matplotlib
+    from matplotlib.figure import Figure
+
+    rows = _curve_rows(list(histories))
+    style = {"font.size": 8, "axes.labelsize": 8, "legend.fontsize": 8, "xtick.labelsize": 7, "ytick.labelsize": 7}
+    with matplotlib.rc_context(style):
+        fig = Figure(figsize=(7.2, 2.6 * len(rows)), layout="constrained")
+        for subfig, (title, names) in zip(fig.subfigures(len(rows), 1, squeeze=False)[:, 0], rows):
+            axes = subfig.subplots(1, 2)
+            for name in names:
+                colour, marker = CURVE_STYLE.get(name, ("#7f7f7f", "."))
+                for ax, key in zip(axes, ("val_mean_auroc", "train_loss")):
+                    epochs, values = _mean_curve(histories[name], key)
+                    # Hollow markers, so curves lying on top of each other still show every marker shape.
+                    ax.plot(epochs, values, color=colour, marker=marker, markersize=6.5 if marker == "*" else 4.5,
+                            markerfacecolor="none", markeredgewidth=1.0, linewidth=1.4, label=name)
+            n_epochs = max(h[-1]["epoch"] for name in names for h in histories[name])
+            ticks = range(1, n_epochs + 1) if n_epochs <= 12 else [1, *range(5, n_epochs + 1, 5)]
+            for ax, ylabel in zip(axes, ("Validation mean AUROC (14 findings)", "Training loss (weighted BCE)")):
+                ax.set_xlabel("Epoch")
+                ax.set_ylabel(ylabel)
+                ax.set_xlim(0.5, n_epochs + 0.5)
+                ax.set_xticks(list(ticks))
+                ax.grid(axis="y", color="#e6e6e6", linewidth=0.6)
+                ax.set_axisbelow(True)
+                ax.spines[["top", "right"]].set_visible(False)
+            handles, labels = axes[0].get_legend_handles_labels()
+            subfig.legend(handles, labels, loc="outside upper right", ncols=len(names), frameon=False)
+            subfig.suptitle(title, x=0.01, ha="left", fontsize=9, fontweight="bold")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(path, dpi=200)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -445,7 +533,7 @@ def main(argv: list[str] | None = None) -> None:
     if len(tables["view_gap"]):
         print()
         print(markdown_table(tables["view_gap"]))
-    print(f"\nWrote {args.out} and {args.assets / 'auroc_by_view.png'}")
+    print(f"\nWrote {args.out}, {args.assets / 'auroc_by_view.png'} and {args.assets / 'training_curves.png'}")
 
 
 if __name__ == "__main__":
