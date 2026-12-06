@@ -7,20 +7,74 @@ A chest X-ray classifier can learn easy clues that are correlated with the label
 - **RQ1:** do age, sex and view improve a classifier?
 - **RQ2:** does it rely on shortcuts such as the view?
 
-The Indiana second-hospital test (RQ3) is a nice-to-have and is out of scope for now.
+The Indiana second-hospital test (RQ3) was a nice-to-have and was dropped for time.
 
 ## Status
 
+Done, except shortcut test T2b (lungs hidden), which was also dropped for time.
+
 | | |
 |---|---|
-| Done | Data download and preprocessing, the 5 models, training with checkpoints and resume, evaluation (AUROC overall and inside AP and PA images, patient-level bootstrap CIs), results tables, TALC and Colab scripts, tests |
-| First result | Metadata-only baseline: test mean AUROC **0.603** [95% CI 0.592–0.614] over 3 seeds; Baltruschat et al. report 0.61 |
-| Data | Downloaded and preprocessed (`data/nih/processed/`, 5.6 GB), and on TALC |
-| Must-have runs | Done on TALC: A, B, C, C without view × 3 seeds (12 runs). Results are in the executed [`01_results.ipynb`](01_results.ipynb) |
-| Shortcut tests | Done on A and B (3 seeds each): T2a, T3, T4 and Grad-CAM vs boxes, in the executed [`02_shortcut_tests.ipynb`](02_shortcut_tests.ipynb). T3a on the real images: the view is readable from 32×32 thumbnails with AUROC **0.967** [0.963–0.970] (see [Shortcut tests](#shortcut-tests)) |
-| Next | The retraining tests below |
-| Retraining tests | Code for T1 (view-balanced training set, with a matched control) and T5 (strong augmentation) on B is ready: `bash talc/submit_retrain.sh`, about 8 h on TALC (see [Tests that retrain B](#tests-that-retrain-b-t1-its-control-and-t5)) |
-| If time | T2b (lungs hidden) |
+| Pipeline | Data download and preprocessing, the 5 models, training with checkpoints and resume, evaluation (AUROC overall and inside AP and PA images, patient-level bootstrap CIs), results tables and figures, TALC and Colab scripts, 74 tests |
+| Runs | 24: A, B, C, C_noview and the baseline, plus B_T1, B_T1rand and B_T5 (the shortcut tests that retrain B), each with seeds 0, 1 and 2. The 21 image-model runs took about 17.5 GPU-hours of training on one Tesla T4 on TALC; the baseline trains in seconds on a CPU |
+| Shortcut tests | T2a, T3, T4 and Grad-CAM vs boxes on A, B, B_T1 and B_T5; T1 (with its control T1rand) and T5 retrain B |
+| Results | The executed notebooks [`01_results.ipynb`](01_results.ipynb) (RQ1, RQ2, AP vs PA, view gaps, training curves) and [`02_shortcut_tests.ipynb`](02_shortcut_tests.ipynb) (evidence table and every shortcut test); summary below |
+
+## Main results
+
+Test set (25,596 images), mean AUROC over the 14 findings, averaged over 3 seeds, with 95% patient-level bootstrap CIs. `python -m cxr.summarize` rebuilds both tables (`outputs/results/summary.csv` and `comparisons.csv`).
+
+| Experiment | All images | AP | PA |
+|---|---|---|---|
+| `A` | 0.773 [0.767, 0.780] | 0.749 [0.739, 0.758] | 0.764 [0.754, 0.773] |
+| `B` | 0.805 [0.799, 0.811] | 0.779 [0.770, 0.789] | 0.803 [0.794, 0.811] |
+| `C` | 0.806 [0.799, 0.812] | 0.777 [0.765, 0.788] | 0.803 [0.794, 0.810] |
+| `C_noview` | 0.808 [0.802, 0.814] | 0.783 [0.773, 0.791] | 0.806 [0.797, 0.813] |
+| `baseline` | 0.603 [0.592, 0.614] | 0.547 [0.527, 0.565] | 0.557 [0.544, 0.569] |
+| `B_T1` | 0.801 [0.795, 0.807] | 0.771 [0.759, 0.780] | 0.800 [0.791, 0.807] |
+| `B_T1rand` | 0.804 [0.798, 0.810] | 0.776 [0.766, 0.785] | 0.801 [0.793, 0.810] |
+| `B_T5` | 0.810 [0.803, 0.815] | 0.784 [0.775, 0.792] | 0.806 [0.797, 0.814] |
+
+Paired differences in mean AUROC on the same patient resamples; a difference counts only if its CI excludes 0. `+border`: the same runs with the border and corners of the test images blacked out (T2a).
+
+| Difference | All images | AP | PA |
+|---|---|---|---|
+| B − A | +0.0323 [+0.0290, +0.0355] | +0.0307 [+0.0243, +0.0388] | +0.0389 [+0.0333, +0.0448] |
+| C − B | +0.0004 [-0.0015, +0.0024] | -0.0018 [-0.0092, +0.0038] | -0.0005 [-0.0029, +0.0018] |
+| C_noview − B | +0.0028 [+0.0012, +0.0046] | +0.0034 [-0.0018, +0.0076] | +0.0025 [+0.0004, +0.0045] |
+| C − C_noview | -0.0024 [-0.0039, -0.0008] | -0.0052 [-0.0104, -0.0010] | -0.0030 [-0.0051, -0.0009] |
+| B_T1 − B | -0.0043 [-0.0067, -0.0019] | -0.0084 [-0.0175, -0.0012] | -0.0032 [-0.0059, -0.0005] |
+| B_T1 − B_T1rand | -0.0035 [-0.0054, -0.0015] | -0.0052 [-0.0114, -0.0007] | -0.0014 [-0.0043, +0.0015] |
+| B_T1rand − B | -0.0009 [-0.0030, +0.0012] | -0.0032 [-0.0107, +0.0021] | -0.0019 [-0.0044, +0.0010] |
+| B_T5 − B | +0.0044 [+0.0026, +0.0064] | +0.0044 [-0.0009, +0.0088] | +0.0028 [+0.0002, +0.0054] |
+| A+border − A | -0.0067 [-0.0081, -0.0054] | -0.0078 [-0.0099, -0.0057] | -0.0066 [-0.0084, -0.0047] |
+| B+border − B | -0.0068 [-0.0084, -0.0051] | -0.0058 [-0.0080, -0.0036] | -0.0076 [-0.0099, -0.0052] |
+
+The view can be read from the image alone: a logistic regression on 32×32 thumbnails tells AP from PA with AUROC 0.967 [0.963, 0.970] (T3a). The T4 and Grad-CAM results per finding are in [`02_shortcut_tests.ipynb`](02_shortcut_tests.ipynb) and `assets/shortcuts_boxes.png`, the view gaps (T1) in [`01_results.ipynb`](01_results.ipynb).
+
+## Reproducing the results
+
+**From the trained models** (CPU only, minutes; no images needed):
+
+1. [Setup](#setup), then unzip the checkpoint ZIP into the repo root (see [Trained models](#trained-models)).
+2. `uv run python -m cxr.summarize`: the tables above, `outputs/results/results.md` and the figures in `assets/`.
+3. `uv run python -m cxr.shortcuts report`: `outputs/results/shortcuts.md` (the evidence table and every test without retraining) and the shortcut-test figures.
+4. [`01_results.ipynb`](01_results.ipynb) (it runs step 2 itself) and [`02_shortcut_tests.ipynb`](02_shortcut_tests.ipynb) show the tables and figures.
+
+**From scratch** (a 45 GB download, then about 17.5 GPU-hours of training plus a few minutes of testing per run):
+
+1. [Data](#data): `cxr.download`, then `cxr.preprocess`.
+2. On [TALC](#talc): `bash talc/submit_must_have.sh`, `bash talc/submit_shortcuts.sh` and `bash talc/submit_retrain.sh`. On any CPU: the baseline with `python -m cxr.train --model baseline --seed 0 --evaluate` (seeds 0, 1 and 2) and T3a with `python -m cxr.shortcuts view-probe`.
+3. Copy every run folder into one `outputs/runs/`, then steps 2 to 4 above.
+
+## Trained models
+
+The 24 trained runs are too large for git (607 MB zipped). They are in `ensf519_checkpoints_and_results.zip`, submitted on D2L with this repository. Unzip it into the repo root: the files land in `outputs/runs/` and `outputs/results/`. Each run folder `outputs/runs/<experiment>_s<seed>/` holds:
+- `best.pt`: the weights of the epoch with the best validation mean AUROC, the ones tested;
+- `config.json`, `history.json` (training loss, validation AUROC and seconds per epoch) and `train_summary.json` (totals);
+- `test_preds.npz` and `test_metrics.json`, and the shortcut-test outputs (`test_border_*`, `box_occlusion*`, `gradcam*`, `view_probe_features*`).
+
+To load one in Python: `model = cxr.models.build_model("B", pretrained=False)`, then `model.load_state_dict(torch.load("outputs/runs/B_s0/best.pt", map_location="cpu", weights_only=True)["model"])`. The weights were saved on a GPU, so `map_location="cpu"` is needed on a machine without one; the `cxr` commands already do this.
 
 ## Repository layout
 
@@ -42,11 +96,11 @@ cxr/                     the project package; commands run as `python -m cxr.<co
   metrics.py             AUROC, bootstrap, paired comparisons
 talc/                    TALC setup and SLURM scripts
 colab/train_colab.ipynb  backup: train one model on Google Colab
-tests/                   pytest suite (runs on CPU in about 30 s)
+tests/                   pytest suite (74 tests, about a minute on CPU)
 00_data_exploration.ipynb  dataset checks vs the proposal, AP vs PA differences
 01_results.ipynb           RQ1 / RQ2 tables and plots from the evaluated runs
 02_shortcut_tests.ipynb    shortcut-test tables and figures (evidence table, T2a, T3, T4, Grad-CAM)
-assets/                  figures for the report
+assets/                  figures (*_column.png: one column wide, for the report)
 data/, outputs/          datasets and runs (not in git)
 ```
 
@@ -103,7 +157,7 @@ All models use the following:
 python -m cxr.train --model baseline --seed 0 --evaluate           # metadata only, any CPU
 python -m cxr.train --model B --seed 0 --train-subset 20000         # pilot on about 20k images
 python -m cxr.train --model B --seed 0 --resume --evaluate          # full run (resumes if interrupted)
-python -m cxr.summarize                                             # tables in outputs/results/, figure in assets/
+python -m cxr.summarize                                             # tables in outputs/results/, figures in assets/
 ```
 
 Each run folder `outputs/runs/<model>_s<seed>/` holds:
@@ -124,7 +178,7 @@ Every analysis after that runs from the saved predictions on any CPU.
 
 ## Shortcut tests
 
-The tests of the proposal's Table 3 that need no retraining, run on trained models A and B (3 seeds each). Each test changes one thing, so its result is evidence about one possible shortcut; we claim a shortcut only if two independent tests agree. T1 and T5 retrain B (see [below](#tests-that-retrain-b-t1-its-control-and-t5)); T2b needs a segmentation model and is left for if time.
+The tests of the proposal's Table 3 that need no retraining, run on trained models A and B, and on the retrained B_T1 and B_T5 (3 seeds each). Each test changes one thing, so its result is evidence about one possible shortcut; we claim a shortcut only if two independent tests agree. T1 and T5 retrain B (see [below](#tests-that-retrain-b-t1-its-control-and-t5)); T2b needs a segmentation model and was dropped for time.
 
 ```bash
 bash talc/submit_shortcuts.sh          # on TALC: one GPU job per run (A_s0 ... B_s2; RUNS="B_s0" to choose)
@@ -168,11 +222,11 @@ TALC runs one of your jobs at a time, so the 15 jobs take about 8 hours. A short
 
 ## TALC
 
-TALC has RTX A4000 GPUs (16 GB) shared by the whole course, so queue jobs early. A 4-hour time limit is set per job; resubmitting the same job resumes it. TALC's GPU queue allows each user only **1 GPU and 2 CPUs at a time**. Your jobs therefore run one after another, and asking for more CPUs leaves a job pending forever (`QOSMaxCpuPerUserLimit`). To run more at once, teammates submit from their own accounts.
+TALC's GPU nodes have NVIDIA Tesla T4 GPUs (16 GB), shared by the whole course, so queue jobs early. A 4-hour time limit is set per job; resubmitting the same job resumes it. TALC's GPU queue allows each user only **1 GPU and 2 CPUs at a time**. Your jobs therefore run one after another, and asking for more CPUs leaves a job pending forever (`QOSMaxCpuPerUserLimit`). To run more at once, teammates submit from their own accounts.
 
 ```bash
 ssh <it_account>@talc.ucalgary.ca
-git clone https://github.com/xavierlachance/ensf519-cxr-shortcuts.git ENSF519_FinalProject   # private repo: use a GitHub token or SSH key
+git clone https://github.com/xavierlachance/ensf519-cxr-shortcuts.git ENSF519_FinalProject   # while the repo is private: a GitHub token or SSH key
 cd ENSF519_FinalProject
 bash talc/setup_env.sh               # once, on the login node: .venv with CUDA PyTorch, DenseNet weights
 ```
@@ -213,4 +267,12 @@ The setup steps are in the notebook.
 - **Boxes:** all 984 radiologist boxes are on test images.
 - **Near-blank images:** two images are almost blank already in NIH's original files: `00007160_002.png` (train) and `00010007_121.png` (test). They are kept so the official test set stays as published.
 - **Text markers:** many AP images carry burned-in "PORTABLE" / "AP" text markers, one of the possible shortcuts.
-- **AI use:** Claude Code helped write this code scaffold (for the course's AI-use declaration).
+
+## Acknowledgements and AI use
+
+- **Dataset:** NIH ChestX-ray14, provided by the NIH Clinical Center (X. Wang et al., "ChestX-ray8: Hospital-scale chest X-ray database and benchmarks on weakly-supervised classification and localization of common thorax diseases," CVPR 2017). It is downloaded from NIH's Box folder and not redistributed here.
+- **Pretrained model:** DenseNet-121 (G. Huang et al., "Densely connected convolutional networks," CVPR 2017) with torchvision's ImageNet weights, in models B, C and C_noview. Fine-tuning all layers follows CheXNet (P. Rajpurkar et al., 2017).
+- **Method implemented from its paper:** Grad-CAM (R. R. Selvaraju et al., ICCV 2017).
+- **Software:** PyTorch and torchvision, NumPy, pandas, scikit-learn, matplotlib, Pillow, tqdm, Jupyter and pytest; uv manages the environment.
+- **Compute:** the University of Calgary's TALC cluster.
+- **AI use:** Claude Code (Anthropic) wrote most of this repository's code, tests and documentation at our direction. We designed the study (see the proposal), chose the experiments and ran them.
