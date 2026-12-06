@@ -74,7 +74,7 @@ def test_train_evaluate_summarize(synthetic_dir, tmp_path):
     assert tables["comparisons"].empty  # (A, baseline) is not one of the planned comparisons
     for name in (
         "summary.csv", "per_label.csv", "comparisons.csv", "view_only.csv", "results.md", "auroc_by_view.png",
-        "training_curves.png",
+        "training_curves.png", "training_curves_column.png",
     ):
         assert (out / name).exists()
 

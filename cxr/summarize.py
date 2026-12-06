@@ -21,8 +21,9 @@ defined in all three strata, and for each planned comparison the difference of e
 resamples, so these differences are paired too.
 
 Writes outputs/results/{summary,edited_images,per_label,comparisons,view_gap,view_only}.csv, a markdown report
-outputs/results/results.md and the figures assets/auroc_by_view.png and assets/training_curves.png (validation
-mean AUROC and training loss per epoch, from each run's history.json).
+outputs/results/results.md and the figures assets/auroc_by_view.png, assets/training_curves.png (validation
+mean AUROC and training loss per epoch, from each run's history.json) and assets/training_curves_column.png (the
+models' validation mean AUROC only, one column wide for the report).
 """
 
 from __future__ import annotations
@@ -62,12 +63,14 @@ EXPERIMENT_KEYS = (
     "augment", "amp", "pretrained", "train_subset", "val_subset", "max_steps_per_epoch", "image_size", "balance_view",
 )
 VIEW_GAPS = ("AP - PA", "all - mean(AP, PA)")
-# Colour and marker of each experiment in the training-curve figure, the same in every panel. The curves of B, C
-# and C_noview lie on top of each other, as do those of B and its retrained versions, so each of those groups has
-# colours that stay apart for colour-blind readers too; the markers also tell the lines apart in greyscale.
+# Colour and marker of each experiment, the same in every figure: the training curves here and the box tests in
+# cxr.shortcuts. The curves of B, C and C_noview lie on top of each other, as do those of B and its retrained
+# versions, and the box-test figure puts A, B, B_T1 and B_T5 side by side. Each of those groups has colours that
+# stay apart for colour-blind readers too (the baseline, far below every other curve, takes the purple that is
+# too close to B's blue); the markers also tell them apart in greyscale.
 CURVE_STYLE = {
-    "A": ("#6a4ce2", "D"), "B": ("#257de0", "o"), "C": ("#f47230", "s"), "C_noview": ("#00b894", "^"),
-    "baseline": ("#ee7fac", "v"), "B_T1": ("#008a17", "P"), "B_T1rand": ("#f2a600", "X"), "B_T5": ("#ec4647", "*"),
+    "A": ("#ee7fac", "D"), "B": ("#257de0", "o"), "C": ("#f47230", "s"), "C_noview": ("#00b894", "^"),
+    "baseline": ("#6a4ce2", "v"), "B_T1": ("#008a17", "P"), "B_T1rand": ("#f2a600", "X"), "B_T5": ("#ec4647", "*"),
 }
 
 
@@ -368,6 +371,7 @@ def summarize(
     histories = training_histories(directory, runs)
     if histories:
         _plot_training_curves(histories, assets_dir / "training_curves.png")
+        _plot_training_curves_column(histories, assets_dir / "training_curves_column.png")
     return tables
 
 
@@ -476,6 +480,26 @@ def _mean_curve(histories: list[list[dict]], key: str) -> tuple[np.ndarray, np.n
     return np.arange(1, values.shape[1] + 1), np.nanmean(values, axis=0)
 
 
+def _draw_curves(ax, histories: dict[str, list[list[dict]]], names: list[str], key: str, ylabel: str,
+                 markersize: float, linewidth: float) -> None:
+    """One panel: the seed-mean curve of `key` (see _mean_curve) of each experiment in `names` against the epoch,
+    in the experiment's CURVE_STYLE colour and marker."""
+    for name in names:
+        colour, marker = CURVE_STYLE.get(name, ("#7f7f7f", "."))
+        epochs, values = _mean_curve(histories[name], key)
+        # Hollow markers, so curves lying on top of each other still show every marker shape.
+        ax.plot(epochs, values, color=colour, marker=marker, markersize=markersize * (1.45 if marker == "*" else 1),
+                markerfacecolor="none", markeredgewidth=0.7 * linewidth, linewidth=linewidth, label=name)
+    n_epochs = max(h[-1]["epoch"] for name in names for h in histories[name])
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel(ylabel)
+    ax.set_xlim(0.5, n_epochs + 0.5)
+    ax.set_xticks(list(range(1, n_epochs + 1) if n_epochs <= 12 else [1, *range(5, n_epochs + 1, 5)]))
+    ax.grid(axis="y", color="#e6e6e6", linewidth=0.6)
+    ax.set_axisbelow(True)
+    ax.spines[["top", "right"]].set_visible(False)
+
+
 def _plot_training_curves(histories: dict[str, list[list[dict]]], path: Path) -> None:
     """Validation mean AUROC and training loss per epoch, averaged over the seeds still training at that epoch
     (early stopping ends seeds at different epochs). One row of two panels per group from _curve_rows. Sized for
@@ -489,28 +513,36 @@ def _plot_training_curves(histories: dict[str, list[list[dict]]], path: Path) ->
         fig = Figure(figsize=(7.2, 2.6 * len(rows)), layout="constrained")
         for subfig, (title, names) in zip(fig.subfigures(len(rows), 1, squeeze=False)[:, 0], rows):
             axes = subfig.subplots(1, 2)
-            for name in names:
-                colour, marker = CURVE_STYLE.get(name, ("#7f7f7f", "."))
-                for ax, key in zip(axes, ("val_mean_auroc", "train_loss")):
-                    epochs, values = _mean_curve(histories[name], key)
-                    # Hollow markers, so curves lying on top of each other still show every marker shape.
-                    ax.plot(epochs, values, color=colour, marker=marker, markersize=6.5 if marker == "*" else 4.5,
-                            markerfacecolor="none", markeredgewidth=1.0, linewidth=1.4, label=name)
-            n_epochs = max(h[-1]["epoch"] for name in names for h in histories[name])
-            ticks = range(1, n_epochs + 1) if n_epochs <= 12 else [1, *range(5, n_epochs + 1, 5)]
-            for ax, ylabel in zip(axes, ("Validation mean AUROC (14 findings)", "Training loss (weighted BCE)")):
-                ax.set_xlabel("Epoch")
-                ax.set_ylabel(ylabel)
-                ax.set_xlim(0.5, n_epochs + 0.5)
-                ax.set_xticks(list(ticks))
-                ax.grid(axis="y", color="#e6e6e6", linewidth=0.6)
-                ax.set_axisbelow(True)
-                ax.spines[["top", "right"]].set_visible(False)
+            for ax, key, ylabel in zip(axes, ("val_mean_auroc", "train_loss"),
+                                       ("Validation mean AUROC (14 findings)", "Training loss (weighted BCE)")):
+                _draw_curves(ax, histories, names, key, ylabel, markersize=4.5, linewidth=1.4)
             handles, labels = axes[0].get_legend_handles_labels()
             subfig.legend(handles, labels, loc="outside upper right", ncols=len(names), frameon=False)
             subfig.suptitle(title, x=0.01, ha="left", fontsize=9, fontweight="bold")
         path.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(path, dpi=200)
+
+
+def _plot_training_curves_column(histories: dict[str, list[list[dict]]], path: Path) -> bool:
+    """The models' validation mean AUROC per epoch (the top-left panel of _plot_training_curves), sized for one
+    column of a two-column paper (3.5 in wide). False, and no file, if no model has a history."""
+    import matplotlib
+    from matplotlib.figure import Figure
+
+    names = [name for name in histories if name in MODEL_NAMES]
+    if not names:
+        return False
+    style = {"font.size": 7, "axes.labelsize": 7.5, "legend.fontsize": 7, "xtick.labelsize": 6.5, "ytick.labelsize": 6.5}
+    with matplotlib.rc_context(style):
+        fig = Figure(figsize=(3.5, 2.3), layout="constrained")
+        ax = fig.subplots()
+        _draw_curves(ax, histories, names, "val_mean_auroc", "Validation mean AUROC (14 findings)",
+                     markersize=3.4, linewidth=1.1)
+        fig.legend(*ax.get_legend_handles_labels(), loc="outside upper center", ncols=len(names), frameon=False,
+                   handlelength=1.8, columnspacing=1.2)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(path, dpi=300)
+    return True
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -533,7 +565,8 @@ def main(argv: list[str] | None = None) -> None:
     if len(tables["view_gap"]):
         print()
         print(markdown_table(tables["view_gap"]))
-    print(f"\nWrote {args.out}, {args.assets / 'auroc_by_view.png'} and {args.assets / 'training_curves.png'}")
+    print(f"\nWrote {args.out} and the figures auroc_by_view.png, training_curves.png and training_curves_column.png "
+          f"in {args.assets}")
 
 
 if __name__ == "__main__":

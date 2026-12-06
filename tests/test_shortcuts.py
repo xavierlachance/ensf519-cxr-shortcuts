@@ -164,7 +164,8 @@ def test_view_probes(shortcut_run):
 def test_report(shortcut_run):
     out = shortcut_run["out"]
     for name in ("shortcuts.md", "shortcuts_evidence.csv", "shortcuts_boxes.csv", "shortcuts_gradcam.csv",
-                 "shortcuts_view_probe.csv", "shortcuts_border.csv", "shortcuts_boxes.png", "shortcuts_gradcam_examples.png"):
+                 "shortcuts_view_probe.csv", "shortcuts_border.csv", "shortcuts_boxes.png", "shortcuts_boxes_column.png",
+                 "shortcuts_gradcam_examples.png"):
         assert (out / name).exists(), name
     evidence = pd.read_csv(out / "shortcuts_evidence.csv")
     assert set(evidence["test"]) == {"T2a border masking", "T3a view probe (pixels)", "T3b view probe (frozen features)",

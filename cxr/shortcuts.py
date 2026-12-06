@@ -651,7 +651,8 @@ def evidence_table(border: pd.DataFrame, probe: pd.DataFrame, boxes: pd.DataFram
 
 def run_report(runs_root: Path, out_dir: Path, assets_dir: Path, n_boot: int = 1000, seed: int = 0) -> dict[str, pd.DataFrame]:
     """Average every shortcut test over seeds per experiment; write outputs/results/shortcuts.md, shortcuts_*.csv
-    and the figures assets/shortcuts_boxes.png and assets/shortcuts_gradcam_examples.png."""
+    and the figures assets/shortcuts_boxes.png (with shortcuts_boxes_column.png, the same one column wide for the
+    report) and assets/shortcuts_gradcam_examples.png."""
     from cxr.summarize import markdown_table
 
     if n_boot < 1:
@@ -674,6 +675,8 @@ def run_report(runs_root: Path, out_dir: Path, assets_dir: Path, n_boot: int = 1
     if not (tables["boxes"].empty and tables["gradcam"].empty):
         _plot_box_tests(tables["boxes"], tables["gradcam"], assets_dir / "shortcuts_boxes.png")
         figures.append("shortcuts_boxes.png")
+        # The same results one column wide, for the report; not repeated in shortcuts.md.
+        _plot_box_tests_column(tables["boxes"], tables["gradcam"], assets_dir / "shortcuts_boxes_column.png")
     if _plot_example_grid(groups, assets_dir / "shortcuts_gradcam_examples.png"):
         figures.append("shortcuts_gradcam_examples.png")
 
@@ -752,11 +755,19 @@ def _draw_box(ax, box) -> None:
     ax.add_patch(Rectangle((x - 0.5, y - 0.5), w, h, fill=False, edgecolor="lime", linewidth=1.2))
 
 
+def _experiment_styles(experiments: list[str]) -> dict[str, tuple[str, str]]:
+    """Colour and marker of each experiment: its style in the training curves (cxr.summarize.CURVE_STYLE), so an
+    experiment looks the same in every figure, else a grey."""
+    from cxr.summarize import CURVE_STYLE
+
+    spare = ["#7f7f7f", "#4d4d4d", "#a6a6a6"]
+    return {e: CURVE_STYLE.get(e, (spare[k % len(spare)], "o")) for k, e in enumerate(experiments)}
+
+
 def _plot_box_tests(boxes: pd.DataFrame, gradcam: pd.DataFrame, path: Path) -> None:
     """Left: T4 extra drop per finding; right: Grad-CAM pointing-game hit rate against chance."""
     plt = _pyplot()
     fig, axes = plt.subplots(1, 2, figsize=(13, 4.2))
-    colours = ["#4c72b0", "#dd8452", "#55a868", "#c44e52", "#8172b3"]
     for ax, table, column, title, ylabel in (
         (axes[0], boxes, "extra", "T4: extra drop when the box (not a random region) is masked", "drop box - drop random"),
         (axes[1], gradcam, "hit", "Grad-CAM: heatmap peak inside the box", "hit rate (ticks: chance)"),
@@ -766,6 +777,7 @@ def _plot_box_tests(boxes: pd.DataFrame, gradcam: pd.DataFrame, path: Path) -> N
             continue
         findings = list(dict.fromkeys(table["finding"]))
         experiments = list(dict.fromkeys(table["experiment"]))
+        styles = _experiment_styles(experiments)
         width = 0.8 / len(experiments)
         x = np.arange(len(findings))
         for k, experiment in enumerate(experiments):
@@ -773,7 +785,7 @@ def _plot_box_tests(boxes: pd.DataFrame, gradcam: pd.DataFrame, path: Path) -> N
             values = part[column].to_numpy()
             errors = np.vstack([values - part[f"{column}_ci_low"], part[f"{column}_ci_high"] - values])
             offset = (k - (len(experiments) - 1) / 2) * width
-            ax.bar(x + offset, values, width, yerr=errors, capsize=2, label=experiment, color=colours[k % len(colours)])
+            ax.bar(x + offset, values, width, yerr=errors, capsize=2, label=experiment, color=styles[experiment][0])
             if column == "hit":
                 ax.scatter(x + offset, part["box_share"], marker="_", s=120, color="black", zorder=3)
         ax.axhline(0, color="grey", linewidth=0.8)
@@ -784,6 +796,67 @@ def _plot_box_tests(boxes: pd.DataFrame, gradcam: pd.DataFrame, path: Path) -> N
         ax.spines[["top", "right"]].set_visible(False)
     fig.tight_layout()
     _save(fig, path)
+
+
+def _plot_box_tests_column(boxes: pd.DataFrame, gradcam: pd.DataFrame, path: Path) -> None:
+    """The two tests of _plot_box_tests as dot plots with 95% CIs, sized for one column of a two-column paper
+    (3.5 in wide): one row per finding, shared by the T4 panel (extra drop) and the Grad-CAM panel (hit rate, with
+    the box's share of the image, the chance level, as a black tick)."""
+    # A bare Figure rather than pyplot, as in cxr.summarize: it leaves the backend of a calling notebook alone.
+    import matplotlib
+    from matplotlib.figure import Figure
+    from matplotlib.lines import Line2D
+
+    panels = [(table, column, title, xlabel) for table, column, title, xlabel in (
+        (boxes, "extra", "T4: box vs random", "Extra drop"),
+        (gradcam, "hit", "Grad-CAM vs box", "Hit rate"),
+    ) if not table.empty]
+    findings = list(dict.fromkeys(f for table, *_ in panels for f in table["finding"]))
+    experiments = list(dict.fromkeys(e for table, *_ in panels for e in table["experiment"]))
+    styles = _experiment_styles(experiments)
+    rows = np.arange(len(findings))
+    step = 0.8 / len(experiments)
+    style = {"font.size": 7, "axes.titlesize": 7.5, "axes.labelsize": 7, "legend.fontsize": 7,
+             "xtick.labelsize": 6.5, "ytick.labelsize": 7}
+    with matplotlib.rc_context(style):
+        fig = Figure(figsize=(3.5, 0.9 + 0.26 * len(findings)), layout="constrained")
+        axes = fig.subplots(1, len(panels), sharey=True, squeeze=False)[0]
+        for ax, (table, column, title, xlabel) in zip(axes, panels):
+            for k, experiment in enumerate(experiments):
+                part = table[table["experiment"] == experiment].set_index("finding").reindex(findings)
+                values = part[column].to_numpy(dtype=float)
+                errors = np.vstack([values - part[f"{column}_ci_low"].to_numpy(dtype=float),
+                                    part[f"{column}_ci_high"].to_numpy(dtype=float) - values])
+                colour, marker = styles[experiment]
+                # First experiment at the top of each finding's row (the y axis runs downwards).
+                ax.errorbar(values, rows + (k - (len(experiments) - 1) / 2) * step, xerr=errors, fmt=marker,
+                            color=colour, markersize=4.2 if marker == "*" else 3.0, elinewidth=0.9, capsize=0,
+                            label=experiment)
+            if column == "hit":
+                chance = table.groupby("finding")["box_share"].mean().reindex(findings).to_numpy(dtype=float)
+                ax.vlines(chance, rows - 0.45, rows + 0.45, color="black", linewidth=1.1, zorder=3)
+                ax.set_xlim(-0.04, 1.02)  # room for markers at 0 (Nodule)
+                ax.set_xticks([0, 0.5, 1], ["0", "0.5", "1"])
+            else:
+                ax.axvline(0, color="#8c8c8c", linewidth=0.7, zorder=0)
+            for boundary in rows[:-1] + 0.5:
+                ax.axhline(boundary, color="#e6e6e6", linewidth=0.6, zorder=0)
+            ax.set_title(title)
+            ax.set_xlabel(xlabel)
+            ax.tick_params(axis="y", length=0)
+            ax.spines[["top", "right"]].set_visible(False)
+        axes[0].set_yticks(rows, ["All boxes" if f == "all" else f for f in findings])
+        for label in axes[0].get_yticklabels():
+            label.set_fontweight("bold" if label.get_text() == "All boxes" else "normal")
+        axes[0].set_ylim(len(findings) - 0.5, -0.5)
+        handles, labels = axes[0].get_legend_handles_labels()
+        if any(column == "hit" for _, column, *_ in panels):
+            handles.append(Line2D([], [], color="black", marker="|", linestyle="none", markersize=7, markeredgewidth=1.1))
+            labels.append("chance")
+        fig.legend(handles, labels, loc="outside upper center", ncols=len(handles), frameon=False,
+                   handlelength=1.4, columnspacing=1.0, handletextpad=0.4)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(path, dpi=300)
 
 
 def _plot_example_grid(groups: dict[str, list[Path]], path: Path) -> bool:
