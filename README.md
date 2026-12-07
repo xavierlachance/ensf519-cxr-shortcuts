@@ -260,8 +260,8 @@ The setup steps are in the notebook.
 
 - **Ages:** the v2020 metadata has no ages above 100, so the proposal's age filter removes nothing. Age 0 means infants, who appear again at ages 1–5, so those images are kept.
 - **View vs findings:**
-  - AP images have more findings (53% vs 42% with any finding), and Edema is 11 times more common in AP.
-  - The view alone ranks Edema with AUROC 0.75 and Hernia with 0.70 (PA direction). See `00_data_exploration.ipynb`.
+  - On all images, AP images have more findings (53% vs 42% with any finding), and Edema is 11 times more common in AP.
+  - The view alone ranks Edema with AUROC 0.75 and Hernia with 0.62 (PA direction) on all 112,120 images (`00_data_exploration.ipynb`), and 0.68 and 0.70 on the test images (`outputs/results/view_only.csv`).
 - **Baseline:** about 0.60 mean AUROC overall, but only about 0.55 inside AP-only or PA-only images. Much of what patient information "predicts" comes from the view itself.
 - **Boxes:** all 984 radiologist boxes are on test images.
 - **Near-blank images:** two images are almost blank already in NIH's original files: `00007160_002.png` (train) and `00010007_121.png` (test). They are kept so the official test set stays as published.
